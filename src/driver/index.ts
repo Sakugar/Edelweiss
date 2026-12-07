@@ -254,8 +254,9 @@ export const createDriver = (config: DriverConfig, deps: {
       capabilities: TurnState['capabilities'],
       reactionEmojis: string[] = [],
       sendMessageTurnFlags?: SendMessageTurnFlags,
+      reviewContext?: { rc: RenderedContext; afterMs: number },
     ): CahciuaTool[] => {
-      return createToolsForCapabilities(toolProviderDeps(), capabilities, reactionEmojis, sendMessageTurnFlags);
+      return createToolsForCapabilities(toolProviderDeps(), capabilities, reactionEmojis, sendMessageTurnFlags, reviewContext);
     };
 
     let nextTurnId = 1;
@@ -333,7 +334,7 @@ export const createDriver = (config: DriverConfig, deps: {
       },
     });
 
-    const createFeatures = () => createMainTurnFeatures({
+    const createFeatures = (reviewContext?: { rc: RenderedContext; afterMs: number }) => createMainTurnFeatures({
       chatId,
       getChatName,
       chatConfig,
@@ -350,7 +351,9 @@ export const createDriver = (config: DriverConfig, deps: {
       loadTRs,
       loadTurnResponses: deps.loadTurnResponses,
       persistTurnResponse: deps.persistTurnResponse,
-      createCapabilityTools,
+      createCapabilityTools: reviewContext
+        ? (capabilities, emojis, flags) => createCapabilityTools(capabilities, emojis, flags, reviewContext)
+        : createCapabilityTools,
       createSendMessageTurnFlags,
       lastTRInterrupted,
       schedulerController,
@@ -376,7 +379,7 @@ export const createDriver = (config: DriverConfig, deps: {
             executorChatId: chatId,
             log,
             maxImagesAllowed: turn.model.maxImagesAllowed,
-            features: createFeatures(),
+            features: createFeatures({ rc: rcAtStart, afterMs: lastProcessedMs() }),
           });
           lifecycleStarted = true;
           await runTurn(turn, phases);
@@ -415,6 +418,7 @@ export const createDriver = (config: DriverConfig, deps: {
       initialDelayMs,
       typingExtendMs,
       maxDelayMs,
+      interruptInFlight: chatConfig.interruptInFlight,
       startTurn: executeLlmCall,
       onDebounceStateChange: deps.onDebounceStateChange,
       log,
@@ -485,7 +489,7 @@ export const createDriver = (config: DriverConfig, deps: {
           reactionEmojis,
           capabilities,
         }));
-        const schemaTurn = createMainTurn(rcSnapshot, new AbortController(), false);
+        const schemaTurn = createMainTurn(rcSnapshot, new AbortController());
         schemaTurn.capabilities = capabilities;
         schemaTurn.reactionEmojis = reactionEmojis;
         await runFeatureEffects(createTurnContext(schemaTurn), createFeatures(), 'prepareTools');

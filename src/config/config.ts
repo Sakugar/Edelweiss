@@ -54,6 +54,7 @@ const ChatConfigSchema = v.object({
   model: v.optional(v.string(), 'primary'),
   identityName: v.optional(v.string(), 'Edelweiss'),
   systemFiles: v.optional(v.array(v.string()), []),
+  interruptInFlight: v.optional(v.boolean(), true),
   compaction: v.optional(v.object({
     maxContextEstTokens: v.optional(v.number(), 200000),
     workingWindowEstTokens: v.optional(v.number(), 8000),
@@ -134,6 +135,7 @@ const ChatOverrideSchema = v.optional(v.partial(v.object({
   model: v.string(),
   identityName: v.string(),
   systemFiles: v.array(v.string()),
+  interruptInFlight: v.boolean(),
   compaction: v.partial(v.object({
     maxContextEstTokens: v.number(),
     workingWindowEstTokens: v.number(),
@@ -222,8 +224,16 @@ const OneBotConfigSchema = v.optional(v.object({
   accessToken: v.optional(v.string(), ''),
 }), {});
 
+const SystemOneConfigSchema = v.object({
+  endpoint: v.optional(v.pipe(v.string(), v.url(), v.regex(/^https?:\/\//i)), 'https://api.typesafe.ai/v1/systemone'),
+  apiKey: v.pipe(v.string(), v.trim(), v.nonEmpty()),
+  model: v.optional(v.pipe(v.string(), v.trim(), v.nonEmpty()), 'jev-latest'),
+  threshold: v.optional(v.pipe(v.number(), v.minValue(0), v.maxValue(1)), 0.55),
+});
+
 const ConfigSchema = v.object({
   models: v.record(v.string(), v.object(llmEndpointEntries)),
+  systemOne: v.optional(SystemOneConfigSchema),
   telegram: v.optional(v.object({
     botToken: v.string(),
     botApiUrl: v.optional(v.string()),
@@ -242,6 +252,7 @@ const ConfigSchema = v.object({
 
 export type Config = v.InferOutput<typeof ConfigSchema>;
 export type ChatConfig = v.InferOutput<typeof ChatConfigSchema>;
+export type SystemOneConfig = v.InferOutput<typeof SystemOneConfigSchema>;
 
 export interface RuntimeConfig {
   shell: string[];
@@ -262,6 +273,7 @@ export interface ResolvedChatConfig {
   primaryModel: LlmEndpoint;
   primaryApiFormat: ProviderFormat;
   systemFiles: { filename: string; content: string }[];
+  interruptInFlight: boolean;
   compaction: CompactionConfig;
   subagents: {
     enabled: boolean;
@@ -294,6 +306,7 @@ export interface ResolvedChatConfig {
     notDongpo: boolean;
     reducePersonaWords: Record<string, number>;
   };
+  systemOne?: SystemOneConfig;
   skills?: { folder: string };
   notes?: NotesConfig;
   tools: {
@@ -356,6 +369,7 @@ export const resolveChatConfig = (config: Config, chatId: string): ResolvedChatC
     primaryModel,
     primaryApiFormat,
     systemFiles,
+    interruptInFlight: merged.interruptInFlight,
     compaction: {
       ...merged.compaction,
       model: merged.compaction.model ? resolveModel(config, merged.compaction.model) : undefined,
@@ -391,6 +405,7 @@ export const resolveChatConfig = (config: Config, chatId: string): ResolvedChatC
     // Arrays in es-toolkit merge are merged by index; this policy is a replacement list.
     disabledReactions: [...(override.disabledReactions ?? config.chats.default.disabledReactions)],
     humanLikeness: merged.humanLikeness,
+    systemOne: config.systemOne,
     tools: {
       enableAdvancedApi: merged.tools.enableAdvancedApi,
       recordStaySilentReason: merged.tools.recordStaySilentReason,

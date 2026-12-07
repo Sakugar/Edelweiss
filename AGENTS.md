@@ -22,7 +22,7 @@ Key design goals: KV Cache friendly (append-only history, static system prompt, 
 |-------|--------|-------|
 | Telegram integration | Done | Bot + userbot, dedup, fileId merge, credential redaction, per-session ingress queue, associated-channel auto-forward detection (`is_automatic_forward` + cached group → linked-channel lookup, prompts active reply), blocking image-to-text (spoiler photos require manual `read_image`), blocking animation-to-text, blocking custom-emoji-to-text, userbot link-preview metadata adaptation from `MessageMediaWebPage`, userbot Instant View fetch/photo download with `telegram://instant-view/photo/...` references, send message reactions via bot, receive message reactions via Bot API updates with 500ms add/remove debounce, fetch reaction actors via userbot for count-only updates |
 | OneBot integration | Done | OneBot 11 reverse WebSocket server with graceful shutdown and latest-connection ownership, access-token check, message/notice adaptation, NapCat QQ display names (`get_friend_list` remark → `raw.sendRemarkName` → `raw.sendMemberName` / card → `raw.sendNickName` / nickname), QQ face descriptions, QQ `com.tencent.structmsg` news-card link-preview adaptation, first-level merged-forward reading (inline content or `get_forward_msg`, nested forwards left unexpanded; unavailable historical forwards retain placeholders while live ingress stays fail-closed), image-to-text hydration, reconnect-safe send/download PlatformAdapter, fail-closed channel routing (never falls back to Telegram), entry-time ingress timestamp capture, per-chat ordered ingress queue (bounded-retry-then-drop, fail-closed), shared (chatId, messageId) dedup across live ingress and cold-start history pull, cold-start alt-text backfill (best-effort), self-sent synthetic event injection on send |
-| Adaptation | Done | Types, conversion, dual timestamps, rich text parsing, string IDs, phantom edit filtering, platform-resolved `isMyself` identity, Telegram/QQ link-preview content nodes |
+| Adaptation | Done | Types, conversion, dual timestamps, rich text parsing, string IDs, phantom edit filtering, platform-resolved `isMyself` identity, Telegram `@username` bot-mention resolution to canonical `userId`, Telegram/QQ link-preview content nodes |
 | DB / Persistence | Done | events, messages, turn_responses, turn_responses_v2, compactions, image_alt_texts, image_conversations, image_conversation_turns, subagents (lifecycle written on start/status/finalize), subagent_messages (mailbox enqueue + delivered stamp), background_tasks, message_reaction_snapshots tables; 32 migrations |
 | Projection | Done | Reducer (message/blocked-message/edit/delete/reaction), MetaReducer (user rename detection), Immer-based immutability |
 | Rendering | Done | `render(IC, RenderParams) → RC`, Markdown message bodies inside XML envelopes, viewport filtering, Telegram `@username` and inferred QQ numeric UID sender labels, thumbnail content pieces, passive reaction event rendering, blocked-message placeholders as deleted messages, inline `<image>` / `<animation>` / `<sticker>` / `<custom-emoji>` alt text rendering, XML-fenced merged-forward messages |
@@ -136,10 +136,8 @@ src/
 │   ├── call-llm.ts         # Unified LLM call dispatcher (openai-chat / responses / anthropic-messages)
 │   ├── call-llm.test.ts    # LLM dispatcher mapping tests, including OpenAI-compatible cache usage fields
 │   ├── runner.ts           # LLM step executor: triple-provider SSE streaming + lane-based tool scheduling (prelude/read/write/message/serial)
-│   ├── dongpo/             # Local GPT-style 东坡语法 detector
-│   │   ├── index.ts        # Character TF-IDF / logistic regression inference, keyword gate, 120-code-point tail, lazy process-wide judge Promise
-│   │   ├── index.test.ts   # Inference properties, gate, threshold, Unicode tail, and single-load tests
-│   │   └── model.json      # Exported dongpo-judge tuned-v1 model; bundled as a lazy JSON chunk
+│   ├── systemone.ts        # System One writing review: legacy draft gate, turn-start text context, dual noul scoring, fail-open
+│   ├── systemone.test.ts   # Gate, context selection, exact prompts, score boundaries, and failure handling tests
 │   ├── compaction.ts       # Context compaction: LLM-based conversation summarization (triple-provider); reuses the main-turn system prompt + tools with tool_choice: none for prompt-cache prefix reuse
 │   ├── scheduler.ts        # Explicit Driver scheduler: pure scheduling decisions + single-timer/interrupt/start execution
 │   ├── scheduler.test.ts   # Focused scheduling-decision and controller tests
@@ -173,7 +171,7 @@ src/
 │   │   ├── bash.ts           # createBashTool + built-in pseudo commands (chat_info, skill_info)
 │   │   ├── send-message.ts   # createSendMessageTool
 │   │   ├── send-message-speech-tics.ts # Async per-turn send-boundary speech-tic reviews (“确实”, concessions, rigid contrasts, and GPT-style 东坡语法)
-│   │   ├── send-message-speech-tics.test.ts # Dongpo send rejection, per-turn reset, disabled/focus bypass, and review ordering tests
+│   │   ├── send-message-speech-tics.test.ts # Defensive writing rejection, per-turn reset, disabled/focus bypass, and review ordering tests
 │   │   ├── advanced-im-api.ts # createAdvancedImApiTool (per-platform raw Bot API / OneBot 11 access)
 │   │   ├── web-search.ts     # createWebSearchTool (Tavily)
 │   │   ├── web-fetch.ts      # createWebFetchTool
@@ -483,6 +481,8 @@ Projection runs immediately on every event — IC is always current. Scheduling 
 - `typingExtendMs` (number, default `5000`): delay reset on new messages or typing events.
 - `maxDelayMs` (number, default `30000`): per-batch hard deadline — forces an LLM call and, after expiry, prevents ordinary new messages from endlessly aborting it.
 
+`interruptInFlight` (boolean, default `true`) is a chat-level setting, inherited from `chats.default` and overridable per chat. When disabled, new messages and manual `/compact` wait for the active turn instead of aborting its request. Debounce and runtime-event handling at step boundaries are unchanged.
+
 Scheduling lives in Driver (not a separate orchestration layer) because it coordinates Driver-owned turn state, interruption, compaction blocking, and mailbox wake-ups. Signals still hold shared per-chat values, but scheduling transitions are triggered explicitly.
 
 **Offline mode** uses a per-chat `offline` signal. While offline, message-triggered starts require an unprocessed external mention or reply. Mailbox wake-ups and interrupted tool loops can still start turns. The Driver automatically returns online only when a turn starts offline with an unprocessed external mention or reply, starts outside an explicit wake-up, and completes without interruption. Each mode command advances the scheduler's offline version, so a command issued during a turn takes precedence over that turn's automatic transition.
@@ -565,7 +565,7 @@ Before any actual provider request is sent, the Driver applies a final request-l
 
 ### Self Identity and isSelfSent Pipeline
 
-Platform adapters own account-identity resolution. Telegram Adaptation compares the message sender with the configured Telegram bot user id; OneBot Adaptation compares the raw event sender with `self_id`. The result is stored as `CanonicalMessageEvent.isMyself`, persisted in `events.is_myself`, and passed unchanged through `ICMessage.isMyself` to `RenderedContextSegment.isMyself`. Projection, Rendering, and Driver must not infer platform account identity from a global bot id. Driver uses this platform-resolved flag to exclude the bot account's messages from reply and interruption scheduling.
+Platform adapters own account-identity resolution. Telegram Adaptation compares the message sender with the configured Telegram bot user id and resolves Telegram `mention` (`@username`) entities matching the authenticated bot username (`botInfo()?.username`, case-insensitive) to the bot's canonical `userId` on both messages and edits (`TelegramManager.start()` authenticates the bot before starting userbot updates); OneBot Adaptation compares the raw event sender with `self_id`. The result is stored as `CanonicalMessageEvent.isMyself`, persisted in `events.is_myself`, and passed unchanged through `ICMessage.isMyself` to `RenderedContextSegment.isMyself`. Projection, Rendering, and Driver must not infer platform account identity from a global bot id. Driver uses this platform-resolved flag to exclude the bot account's messages from reply and interruption scheduling.
 
 Bot's own sent messages are marked `isSelfSent: true` at creation time by the synthetic event bypass in `src/telegram/driver-hooks.ts`. This flag flows through the full pipeline: `CanonicalMessageEvent.isSelfSent` → `events.is_self_sent` (DB) → `ICMessage.isSelfSent` → `RenderedContextSegment.isSelfSent`. The flag is set at creation, not derived from sender ID (bot may change accounts).
 
@@ -580,7 +580,7 @@ The following optimizations are always active in `composeContext()` (operates on
 - **trimStaleNoToolCallTurnResponses**: Keep only latest 5 TRs without tool calls; older pure-text TRs are dropped before merge.
 - **trimSelfMessagesCoveredBySendToolCalls**: Filter RC segments with `isSelfSent=true` from context assembly (removes duplicate representation — bot messages exist in both RC via userbot and TRs via tool call results).
 - **trimToolResults**: Distance-based mechanical trimming of older oversized tool call results. Oversized means text content `>512 chars` or image content with non-low detail. Only the latest 5 oversized results are kept untrimmed; older oversized results are mechanically trimmed / downgraded.
-- **pruneLengthLimitFailures**: Despite the historical name, removes recoverable `send_message` failures for the 512-byte limit, `agreement_review_required`, `contrast_review_required`, `concession_review_required`, and `dongpo_review_required` from persisted TRs while retaining them in the live turn for correction. Follow-up `send_message`, `react_message`, or `stay_silent` calls resolve the pending prune.
+- **pruneLengthLimitFailures**: Despite the historical name, removes recoverable `send_message` failures for the 512-byte limit, `agreement_review_required`, `contrast_review_required`, `concession_review_required`, and `defensive_review_required` from persisted TRs while retaining them in the live turn for correction. Follow-up `send_message`, `react_message`, or `stay_silent` calls resolve the pending prune.
 
 The send-boundary speech-tic guard in `send-message-speech-tics.ts` intercepts the first draft per turn containing “确实” and returns `agreement_review_required` when `humanLikeness.notQueshi` is enabled (the default). This is a request for semantic review, not a declaration that the whole draft is meaningless: the model must remove only acknowledgement wording and preserve substantive content, or use `react_message` when the draft only agrees. The factory receives the already-resolved reaction capability as a boolean; no TurnState, RC, or persistence schema fields are added. If the rejected call supplied `reply_to`, that id is returned as the suggested reaction target; otherwise the model chooses from message ids already present in rendered chat context. OneBot receives the silent fallback and never sees Telegram reaction instructions.
 
@@ -590,7 +590,9 @@ When `humanLikeness.notRen` is enabled (the default), the same guard intercepts 
 
 ### Human-Likeness Heuristic Toggles
 
-When `humanLikeness.notDongpo` is enabled (the default), the async guard runs the local `src/driver/dongpo/` classifier after existing reviews, only for drafts matching `/[不但仅凭只尚却]|无法|更准确/u`. It scores the final 120 Unicode code points once and returns `dongpo_review_required` only when `score > judge.threshold`, with inline rewrite guidance in `send-message-speech-tics.ts` (no Velin template). This targets GPT-style imagined rebuttals and unnecessary disclaimers, preserving substantive content and justified qualifications. Each turn is flagged at most once; disabled/focus-mode checks never load or score the model. A module-level Promise shares one lazy model/judge across chats and concurrent requests. The model is the unchanged `dongpo-judge/artifacts/tuned-v1/model.json`; dynamic JSON import includes it in the tsdown output as a lazy chunk, without runtime dependency on the neighboring repository.
+When top-level `systemOne` is configured and `humanLikeness.notDongpo` is enabled (the default), the guard applies the legacy draft-only gate `/[不但仅凭只尚却]|无法|更准确/u` after the existing speech-tic checks. Only matches are sent, without truncating the draft. `systemOne.endpoint` and `systemOne.model` default to TypeSafe’s official `https://api.typesafe.ai/v1/systemone` and `jev-latest`; both can be overridden.
+
+Without context, `state` is the draft and the only `noul` question is `is_defensive_writing` (`prompts/defensive-writing.md`). With context, the same request sends `{ context, draft }`, appends `prompts/defensive-writing-context.md` to the first question, and adds `is_uninvited_reply` (`prompts/uninvited-reply.md`). Context uses the turn-start RC: the explicit reply target when supplied, otherwise up to three newest incoming messages after the turn cutoff. Each contributes up to 2,000 text units, including existing image descriptions but no binary pieces. Either valid score strictly above the shared threshold (default 0.55) returns `defensive_review_required` once per turn; an uninvited reply takes priority if both qualify. Focus mode skips the guard, request failures and the 5-second timeout fail open, and malformed answers do not suppress the other question.
 
 The 6 recent-message heuristic checks in `send-message-human-likeness.ts` can be disabled independently via the `humanLikeness` key in chat config (all enabled by default). Disabling one of those checks removes it from both detection and the late-binding XML feedback. `humanLikeness.notErshi`, `humanLikeness.notQueshi`, `humanLikeness.notRen`, and `humanLikeness.notDongpo` are separate keys that control the four send-boundary filters.
 
@@ -607,10 +609,10 @@ The 6 recent-message heuristic checks in `send-message-human-likeness.ts` can be
 | `humanLikeness.notErshi` | Send-boundary regeneration for rigid “不是…而是…”, “是…不是…”, and “不是…是…” templates | `true` |
 | `humanLikeness.notQueshi` | Send-boundary semantic review for drafts containing “确实” | `true` |
 | `humanLikeness.notRen` | Send-boundary semantic review for bare “我认” / “认栽” concessions (not “认为” / “认识” / “认同”) | `true` |
-| `humanLikeness.notDongpo` | Local-model semantic review for GPT-style 东坡语法 after a keyword gate | `true` |
+| `humanLikeness.notDongpo` | System One review for GPT-style defensive writing when configured | `true` |
 | `humanLikeness.reducePersonaWords` | Word → occurrence threshold map; report persona words once the window total is reached | `{}` |
 
-Toggles are per-chat (deep-merged with `default` like all other config). They are defined in `ChatConfigSchema` / `ChatOverrideSchema` in `src/config/config.ts`; the six feedback toggles and `reducePersonaWords` are passed to `collectRecentSendMessageAssessments()`, while `notErshi`, `notQueshi`, and `notRen` are passed to `createSendMessageTool()`.
+Toggles are per-chat (deep-merged with `default` like all other config). They are defined in `ChatConfigSchema` / `ChatOverrideSchema` in `src/config/config.ts`; the six feedback toggles and `reducePersonaWords` are passed to `collectRecentSendMessageAssessments()`, while `notErshi`, `notQueshi`, and `notRen` are passed to `createSendMessageTool()`. The tool provider attaches the System One detector only when `notDongpo` is enabled and `systemOne` is configured.
 
 `tools.recordStaySilentReason` is a separate per-chat switch (default `true`) that includes the `reason` parameter in the `stay_silent` tool schema. It is useful for models whose chain-of-thought is encrypted, since the recorded reason restores some observability; leave it off for models with an open chain-of-thought.
 
