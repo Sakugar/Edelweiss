@@ -1,0 +1,85 @@
+name: 同步上游并打包 Edelweiss
+
+on:
+  schedule:
+    - cron: '17 0,12 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream-next
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.repository == 'Sakugar/Edelweiss' && github.ref == 'refs/heads/next'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      revision: ${{ steps.sync.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: next
+          fetch-depth: 0
+
+      - name: 检查并合并上游 next
+        id: sync
+        shell: bash
+        run: |
+          git fetch --no-tags https://github.com/chiyuki0325/Edelweiss.git refs/heads/next
+          count=$(git rev-list --count HEAD..FETCH_HEAD)
+          if [ "$count" -eq 0 ]; then
+            echo "上游没有新提交，跳过同步和打包。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          before=$(git rev-parse HEAD)
+          git merge --no-edit FETCH_HEAD
+          if ! git diff --quiet "$before" HEAD -- .github/workflows; then
+            echo "::error::上游修改了工作流，请手动审查后同步。"
+            exit 1
+          fi
+          git push origin HEAD:refs/heads/next
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "已同步 $count 个上游提交，当前版本 $(git rev-parse --short HEAD)。" >> "$GITHUB_STEP_SUMMARY"
+
+  package:
+    needs: sync
+    if: needs.sync.outputs.revision != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: inspector/package.json
+          cache: true
+          cache_dependency_path: inspector/pnpm-lock.yaml
+
+      - name: 构建发行包
+        env:
+          TARGET: linux-x64
+        run: ./gradlew :distTar -Ptarget="$TARGET" --console=plain
+
+      - name: 上传发行包
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/distributions/edelweiss-*-linux-x64.tar
+          archive: false
+          if-no-files-found: error
