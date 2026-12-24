@@ -1,9 +1,17 @@
-name: 同步上游并打包 Edelweiss
+name: 同步上游并发布 Edelweiss Nightly
 
 on:
+  push:
+    branches: [next]
+    paths: ['.github/workflows/sync.yml']
   schedule:
     - cron: '17 0,12 * * *'
   workflow_dispatch:
+    inputs:
+      rebuild:
+        description: 即使没有上游更新也重新发布
+        type: boolean
+        default: false
 
 concurrency:
   group: sync-upstream-next
@@ -29,10 +37,20 @@ jobs:
       - name: 检查并合并上游 next
         id: sync
         shell: bash
+        env:
+          REBUILD: ${{ inputs.rebuild }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git fetch --no-tags https://github.com/chiyuki0325/Edelweiss.git refs/heads/next
           count=$(git rev-list --count HEAD..FETCH_HEAD)
           if [ "$count" -eq 0 ]; then
+            if [ "$REBUILD" = true ]; then
+              echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             echo "上游没有新提交，跳过同步和打包。" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -77,9 +95,42 @@ jobs:
           TARGET: linux-x64
         run: ./gradlew :distTar -Ptarget="$TARGET" --console=plain
 
+      - name: 设置固定文件名
+        run: mv build/distributions/edelweiss-*-linux-x64.tar edelweiss-linux-x64.tar
+
       - name: 上传发行包
         uses: actions/upload-artifact@v7
         with:
-          path: build/distributions/edelweiss-*-linux-x64.tar
+          path: edelweiss-linux-x64.tar
           archive: false
           if-no-files-found: error
+
+  publish:
+    needs: [sync, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: edelweiss-linux-x64.tar
+
+      - name: 发布 Nightly
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REVISION: ${{ needs.sync.outputs.revision }}
+        run: |
+          asset=edelweiss-linux-x64.tar
+          test -s "$asset"
+          sha256sum "$asset" > "$asset.sha256"
+          notes="Linux x64 · $GITHUB_SERVER_URL/$GH_REPO/commit/$REVISION"
+          if gh release view nightly >/dev/null; then
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$REVISION" --silent
+            gh release upload nightly "$asset" "$asset.sha256" --clobber
+            gh release edit nightly --prerelease --notes "$notes"
+          else
+            gh release create nightly "$asset" "$asset.sha256" --target "$REVISION" \
+              --prerelease --title "Edelweiss Nightly" --notes "$notes"
+          fi
