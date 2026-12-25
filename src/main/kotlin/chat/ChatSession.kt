@@ -411,21 +411,19 @@ class ChatSession(
     //region 历史提交与通知
 
     /** 将平台侧的正在输入信号转发给调度器，延长防抖等待窗口；豁免列表中的用户由调度器忽略。 */
-    fun onTyping(userId: String? = null) {
+    suspend fun onTyping(userId: String? = null) {
         if (blockedUsers.isBlocked(chatId, userId)) return
-        state?.scheduler?.onTyping(userId)
+        val running = state ?: return
+        if (userId != null && running.agent.withHistoryLock { timeline.user(userId)?.isBot == true }) return
+        running.scheduler.onTyping(userId)
     }
 
     /** 平台按群串行提交已脱敏的事件。OneBot 在同一事务中确认原始收件箱记录。 */
     suspend fun accept(event: ChatEvent, acknowledge: () -> Unit = {}) {
         val running = requireNotNull(state) { "Chat session stopped: $chatId" }
         val message = event.payload as? ChatEventPayload.Message
-        val command = when (val first = message?.content?.firstOrNull()) {
-            is ChatContent.Command -> first
-            is ChatContent.Text -> parseCommand(first.text)
-            else -> null
-        }
-        if (command?.name == "inspect" && message != null && isAddressedToMe(command)) {
+        val command = message?.leadingCommand()
+        if (command?.name == "inspect" && isAddressedToMe(command)) {
             repository.write { acknowledge() }
             if (!message.isMyself && !message.isSelfSent && chatConfig.inspector.allows(message.sender?.id)) {
                 inspectorLink?.let { running.notice("[$INSPECT_LABEL](${it(chatId)})", disableLinkPreview = true) }
@@ -475,6 +473,12 @@ class ChatSession(
         }
     }
 
+    private fun ChatEventPayload.Message.leadingCommand() = when (val first = content.firstOrNull()) {
+        is ChatContent.Command -> first
+        is ChatContent.Text -> parseCommand(first.text)
+        else -> null
+    }
+
     private suspend fun handleMessageSafely(running: RunningState, node: ChatNode.Message) {
         try {
             handleMessage(running, node)
@@ -500,13 +504,14 @@ class ChatSession(
                 Json.encodeToString(preview), text.length,
             )
         }
-        val command = payload.content.firstOrNull() as? ChatContent.Command
+        val command = payload.leadingCommand()
         if (command != null) {
             if (!isAddressedToMe(command)) {
                 logger.info(
                     "Ignoring command addressed to another bot: chatId={} messageId={} command=/{} target={}",
                     chatId, payload.messageId, command.name, command.target,
                 )
+                if (command.name == "compact") return
             } else if (handleCommand(running, command)) {
                 return
             }
@@ -581,10 +586,16 @@ class ChatSession(
         }
     }
 
-    /** 切换离线状态：先落盘再改内存，写失败时状态不变，调用方也不会发通知。 */
     private suspend fun setOffline(running: RunningState, offline: Boolean) {
-        modeRepository.save(chatId, offline)
-        if (offline) running.scheduler.goOffline() else running.scheduler.goOnline()
+        // 写库期间防抖也可能到期，离线先阻断，恢复在线则等写入成功。
+        if (offline) running.scheduler.goOffline()
+        try {
+            modeRepository.save(chatId, offline)
+        } catch (error: Exception) {
+            if (offline) running.scheduler.goOnline()
+            throw error
+        }
+        if (!offline) running.scheduler.goOnline()
     }
 
     private fun compactInBackground(running: RunningState) {
