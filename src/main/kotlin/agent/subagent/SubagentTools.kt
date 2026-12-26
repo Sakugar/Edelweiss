@@ -31,7 +31,8 @@ private data class MessageAgentArgs(
 )
 
 /** 创建子代理的工具；只装配给持有者。 */
-fun spawnAgentTool(manager: SubagentManager): AgentTool = typedTool<SpawnAgentArgs>(
+fun spawnAgentTool(manager: SubagentManager): AgentTool = typedTool(
+    serializer = SpawnAgentArgs.serializer(),
     name = SPAWN_AGENT_TOOL_NAME,
     description = "Create a subagent to complete a task. Returns the new agent's id.",
     parameters = objectSchema {
@@ -55,9 +56,9 @@ fun spawnAgentTool(manager: SubagentManager): AgentTool = typedTool<SpawnAgentAr
             if (args.task.isBlank()) add("task must not be blank")
         }
     },
-    execute = { args ->
+    execute = { args, metadata ->
         try {
-            val childId = manager.spawn(args.task, args.context, args.expectedOutput)
+            val childId = manager.spawn(args.task, args.context, args.expectedOutput, metadata)
             ToolOutcome.json(
                 element = buildJsonObject { put("agent_id", childId) },
                 stillWorking = true,

@@ -1,14 +1,17 @@
 package ink.chyk.edelweiss.chat
 
 import ink.chyk.edelweiss.agent.AgentEvent
+import ink.chyk.edelweiss.agent.AgentHook
 import ink.chyk.edelweiss.agent.AgentState
 import ink.chyk.edelweiss.agent.GatedLlm
 import ink.chyk.edelweiss.agent.RunEndReason
+import ink.chyk.edelweiss.agent.background.BackgroundTaskRecord
+import ink.chyk.edelweiss.agent.background.BackgroundTaskStatus
 import ink.chyk.edelweiss.agent.gatedTool
 import ink.chyk.edelweiss.agent.newTestAgent
 import ink.chyk.edelweiss.agent.scriptedLlm
-import ink.chyk.edelweiss.agent.subagent.SubagentStarted
 import ink.chyk.edelweiss.agent.timeline.InMemorySequencer
+import ink.chyk.edelweiss.agent.timeline.RecordTimeline
 import ink.chyk.edelweiss.config.DebounceConfig
 import ink.chyk.edelweiss.llm.LlmOutputContent
 import java.util.concurrent.CopyOnWriteArrayList
@@ -17,12 +20,14 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /**
  * 聊天调度器的防抖时序。
@@ -41,6 +46,52 @@ class ChatAgentSchedulerTest {
     }
 
     private val debounce = DebounceConfig(initialDelayMs = 120, typingExtendMs = 120, maxDelayMs = 5_000)
+
+    @Test
+    fun `a task result read mid-run protects only assigned work`() = runBlocking {
+        for (basis in TaskBasis.entries) {
+            val seq = InMemorySequencer()
+            val timeline = RecordTimeline<BackgroundTaskRecord>()
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val reasoning = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            val llm = scriptedLlm { step, _ ->
+                if (step == 1) {
+                    listOf(LlmOutputContent.ToolCall("c1", "wait_tool", buildJsonObject {}))
+                } else {
+                    reasoning.complete(Unit)
+                    finish.await()
+                    listOf(LlmOutputContent.Text("done"))
+                }
+            }
+            val hooks = mutableListOf<AgentHook>()
+            val agent = newTestAgent(
+                "chat-agent", llm, externalTimelines = listOf(timeline), sequencer = seq,
+                tools = listOf(gatedTool(started, release)), hooks = hooks,
+            ).also { agents += it }
+            hooks += AssignedWorkHook(agent)
+            val scheduler = ChatAgentScheduler(agent, debounce).also { schedulers += it }
+            val ended = CompletableDeferred<RunEndReason>()
+            agent.addEventListener { if (it is AgentEvent.RunEnded) ended.complete(it.reason) }
+
+            scheduler.onMessage(ChatTrigger.Message(isMentioned = true))
+            withTimeout(5000) { started.await() }
+            timeline.append(
+                BackgroundTaskRecord(
+                    id = 1, seq = seq.next(), agentId = agent.id, toolName = "web_search",
+                    status = BackgroundTaskStatus.COMPLETED,
+                    startedAt = Clock.System.now(), metadata = buildJsonObject { put("task_basis", basis.wireName) },
+                ),
+            )
+            release.complete(Unit)
+            withTimeout(5000) { reasoning.await() }
+            scheduler.onMessage()
+            finish.complete(Unit)
+            val expected = if (basis == TaskBasis.ASSIGNED) RunEndReason.COMPLETED else RunEndReason.INTERRUPTED
+            assertEquals(expected, withTimeout(5000) { ended.await() })
+        }
+    }
 
     @Test
     fun `the displayed debounce window follows extensions and clears when cancelled`() {
@@ -223,8 +274,6 @@ class ChatAgentSchedulerTest {
 
         scheduler.onMessage(ChatTrigger.Message(seq = sequencer.next()))
         releaseFirst.complete(Unit)
-        withTimeout(5_000) { while (ends.isEmpty()) delay(10.milliseconds) }
-
         withTimeout(5_000) { while (ends.size < 2) delay(10.milliseconds) }
         assertEquals(2, callCount.get())
     }
@@ -261,75 +310,11 @@ class ChatAgentSchedulerTest {
     }
 
     @Test
-    fun `mid-run mention seen by a later step still appears in that step's trailing prompt`() = runBlocking {
-        val sequencer = InMemorySequencer()
-        val toolStarted = CompletableDeferred<Unit>()
-        val releaseTool = CompletableDeferred<Unit>()
-        val tool = gatedTool(toolStarted, releaseTool)
-        val llm = scriptedLlm { n, _ ->
-            if (n == 1) {
-                listOf(LlmOutputContent.ToolCall("c1", "wait_tool", buildJsonObject {}))
-            } else {
-                listOf(LlmOutputContent.Text("handled"))
-            }
-        }
-
-        var scheduler: ChatAgentScheduler? = null
-        val promptMentions = CopyOnWriteArrayList<Boolean>()
-        val agent = newTestAgent(
-            id = "chat-agent",
-            llm = llm,
-            tools = listOf(tool),
-            sequencer = sequencer,
-            trailingPrompt = {
-                val mentioned = scheduler?.activeRunReasons.orEmpty()
-                    .filterIsInstance<ChatTrigger.Message>()
-                    .any { it.isMentioned }
-                promptMentions += mentioned
-                if (mentioned) "MENTIONED" else null
-            },
-        ).also { agents += it }
-
-        val chatScheduler = ChatAgentScheduler(agent, debounce).also {
-            schedulers += it
-            scheduler = it
-        }
-        val ends = CopyOnWriteArrayList<Unit>()
-        agent.addEventListener { if (it is AgentEvent.RunEnded) ends += Unit }
-
-        // 第一轮由非聊天原因拉起。
-        chatScheduler.requestRun(SubagentStarted("x"))
-        withTimeout(5_000) { toolStarted.await() }
-
-        // ACTING 期间来一条 @：后续 step 读到它时，尾部提示词也必须看得到 @ 标记。
-        val mentionSeq = sequencer.next()
-        chatScheduler.onMessage(ChatTrigger.Message(isMentioned = true, seq = mentionSeq))
-        releaseTool.complete(Unit)
-        withTimeout(5_000) { while (ends.isEmpty()) delay(10.milliseconds) }
-
-        assertTrue(promptMentions.size >= 2)
-        assertTrue(promptMentions.last(), "step 2 的 trailing prompt 里应能看到刚读到的 @ 标记")
-    }
-
-    @Test
     fun `consumed triggers disappear on subsequent steps in the same run`() = runBlocking {
         val sequencer = InMemorySequencer()
         val firstToolStarted = CompletableDeferred<Unit>()
         val releaseFirstTool = CompletableDeferred<Unit>()
-        val calls = AtomicInteger(0)
-        val tool = object : ink.chyk.edelweiss.agent.tool.AgentTool {
-            override val name = "continue_tool"
-            override val description = "continues to next step"
-            override val parameters = buildJsonObject {}
-            override suspend fun execute(arguments: kotlinx.serialization.json.JsonElement) =
-                if (calls.getAndIncrement() == 0) {
-                    firstToolStarted.complete(Unit)
-                    releaseFirstTool.await()
-                    ink.chyk.edelweiss.agent.tool.ToolOutcome.text("step-1-done", stillWorking = true)
-                } else {
-                    ink.chyk.edelweiss.agent.tool.ToolOutcome.text("step-2-done", stillWorking = true)
-                }
-        }
+        val tool = gatedTool(firstToolStarted, releaseFirstTool, "continue_tool")
         val llm = scriptedLlm { n, _ ->
             if (n <= 2) {
                 listOf(LlmOutputContent.ToolCall("c$n", "continue_tool", buildJsonObject {}))

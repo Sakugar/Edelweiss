@@ -15,6 +15,8 @@ import ink.chyk.edelweiss.agent.AgentSpec
 import ink.chyk.edelweiss.agent.background.BackgroundTaskHeartbeatConfig
 import ink.chyk.edelweiss.agent.compaction.AgentCompactionSpec
 import ink.chyk.edelweiss.agent.compaction.CompactionOutcome
+import ink.chyk.edelweiss.agent.compaction.ForcedSummaryTool
+import ink.chyk.edelweiss.agent.subagent.MESSAGE_AGENT_TOOL_NAME
 import ink.chyk.edelweiss.agent.subagent.SubagentSpec
 import ink.chyk.edelweiss.agent.tool.AgentTool
 import ink.chyk.edelweiss.agent.tool.ToolOutputLimiter
@@ -35,9 +37,13 @@ import ink.chyk.edelweiss.chat.timeline.ChatProjector
 import ink.chyk.edelweiss.chat.timeline.ChatRenderer
 import ink.chyk.edelweiss.chat.timeline.ChatTimeline
 import ink.chyk.edelweiss.chat.timeline.MessageSnapshot
+import ink.chyk.edelweiss.chat.tools.STAY_SILENT_REASON_ARGUMENT
+import ink.chyk.edelweiss.chat.tools.STAY_SILENT_TOOL_NAME
 import ink.chyk.edelweiss.chat.tools.sendmessage.HumanLikenessTracker
 import ink.chyk.edelweiss.chat.tools.sendmessage.SEND_MESSAGE_TOOL_NAME
 import ink.chyk.edelweiss.config.ChatConfig
+import ink.chyk.edelweiss.config.ToolChoice
+import ink.chyk.edelweiss.integrations.jsbridge.JsBridgeClient
 import ink.chyk.edelweiss.integrations.mcp.McpClientManager
 import ink.chyk.edelweiss.llm.SystemOneClient
 import ink.chyk.edelweiss.media.MediaCache
@@ -45,6 +51,7 @@ import ink.chyk.edelweiss.media.MediaDescriber
 import ink.chyk.edelweiss.prompt.PromptRenderer
 import ink.chyk.edelweiss.runtime.WorkspaceRuntime
 import ink.chyk.edelweiss.skills.scanSkills
+import ink.chyk.edelweiss.tools.renderWorkMotivation
 import io.ktor.client.HttpClient
 import java.nio.file.Path
 import java.time.ZoneId
@@ -87,11 +94,13 @@ class ChatSession(
     private val agentRegistry: AgentRegistry,
     renderer: ChatRenderer = ChatRenderer(nicknameOverride = chatConfig.nicknameOverride),
     private val systemOneClient: SystemOneClient? = null,
+    jsBridge: JsBridgeClient? = null,
     private val webHttpClient: HttpClient,
     private val mediaCache: MediaCache,
     private val instantViewImages: TelegramInstantViewImageRepository,
     private val mediaDescriber: MediaDescriber? = null,
     private val modelName: String,
+    private val toolChoice: ToolChoice? = null,
     private val mcpManager: McpClientManager,
     private val clock: Clock = Clock.System,
     internal val zone: ZoneId = ZoneId.systemDefault(),
@@ -122,7 +131,7 @@ class ChatSession(
     private val selfUserRefreshInFlight = AtomicBoolean(false)
 
     /** 纯内存的最近 5 条 `send_message` 拟人化软反馈追踪器，供工具 hook 记录和尾部提示词读取。 */
-    val humanLikenessTracker: HumanLikenessTracker = HumanLikenessTracker(chatConfig.humanLikeness)
+    val humanLikenessTracker: HumanLikenessTracker = HumanLikenessTracker(chatConfig.humanLikeness, jsBridge = jsBridge)
 
     private val timeline = ChatTimeline(adapter.chatId, renderer)
 
@@ -174,6 +183,7 @@ class ChatSession(
             val scratchpad = workspaceRuntime.config.scratchpad.trimEnd('/').ifEmpty { "/" }
             val subagentSpec = chatConfig.subagents?.takeIf { it.enabled }?.let { config ->
                 SubagentSpec(
+                    renderWorkMetadata = ::renderWorkMotivation,
                     model = config.model,
                     systemPrompt = {
                         prompts.render(
@@ -201,6 +211,7 @@ class ChatSession(
                     compaction = AgentCompactionSpec(
                         maxContextTokens = chatConfig.compaction.maxContextTokens,
                         workingWindowTokens = chatConfig.compaction.workingWindowTokens,
+                        forcedSummaryTool = ForcedSummaryTool(MESSAGE_AGENT_TOOL_NAME, "message"),
                     ),
                     toolOutputMaxBytes = chatConfig.tools.maxOutputBytes,
                     maxConcurrentToolCalls = chatConfig.tools.maxConcurrentCalls,
@@ -210,6 +221,8 @@ class ChatSession(
             val agent = agentRegistry.getOrCreate(agentId) {
                 AgentSpec(
                     kind = AgentKind.CHAT,
+                    renderWorkMetadata = ::renderChatWorkMetadata,
+                    hooks = { listOf(AssignedWorkHook(it), humanLikenessTracker) },
                     model = chatConfig.model,
                     chatId = chatId,
                     systemPrompt = { agent ->
@@ -218,6 +231,7 @@ class ChatSession(
                             identityName = chatConfig.identityName,
                             modelName = modelName,
                             currentChannel = chatPlatform(chatId),
+                            toolChoice = toolChoice?.name?.lowercase()?.replace('_', '-').orEmpty(),
                             tools = agent.tools.map { it.name },
                             scratchpad = scratchpad,
                             skillCatalog = skillCatalog,
@@ -227,7 +241,9 @@ class ChatSession(
                     restoreSources = ::restoreHistory,
                     persistState = { cutoff -> repository.saveTitle(chatId, timeline.titleAt(cutoff)) },
                     trailingPrompt = { agent -> buildTrailingPrompt(agent) },
-                    trailingData = { agent -> renderActiveBackgroundTasksXml(agent.activeBackgroundTasks, zone) },
+                    trailingData = { agent ->
+                        renderActiveBackgroundTasksXml(agent.activeBackgroundTasks, ::renderChatWorkMetadata, zone)
+                    },
                     externalTimelines = listOf(timeline),
                     tools = { agent ->
                         chatTools(
@@ -252,6 +268,7 @@ class ChatSession(
                         maxContextTokens = chatConfig.compaction.maxContextTokens,
                         workingWindowTokens = chatConfig.compaction.workingWindowTokens,
                         instructionPrompt = { prompts.render(COMPACTION_PROMPT_TEMPLATE) },
+                        forcedSummaryTool = ForcedSummaryTool(STAY_SILENT_TOOL_NAME, STAY_SILENT_REASON_ARGUMENT),
                     ),
                     evictable = false,
                     persistJournal = true,
@@ -397,6 +414,7 @@ class ChatSession(
             prompts = prompts,
             now = clock.now(),
             zone = zone,
+            toolChoice = toolChoice,
             isInterrupted = scheduler.isInterruptedAfterStep(),
             isMentioned = triggers.any { it.isMentioned },
             isReplied = triggers.any { it.isReplied },

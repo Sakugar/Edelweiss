@@ -5,11 +5,10 @@ import ink.chyk.edelweiss.agent.background.RunOrBackgroundResult
 import ink.chyk.edelweiss.agent.persistence.AgentRunRepository
 import ink.chyk.edelweiss.agent.timeline.StepEntry
 import ink.chyk.edelweiss.agent.tool.AgentTool
-import ink.chyk.edelweiss.agent.tool.ToolBackgroundPolicy
-import ink.chyk.edelweiss.agent.tool.ToolContinuation
 import ink.chyk.edelweiss.agent.tool.ToolExecutionLane
 import ink.chyk.edelweiss.agent.tool.ToolOutcome
 import ink.chyk.edelweiss.agent.tool.ToolOutputLimiter
+import ink.chyk.edelweiss.agent.tool.ToolPreparation
 import ink.chyk.edelweiss.agent.tool.toLlmTool
 import ink.chyk.edelweiss.llm.LlmApi
 import ink.chyk.edelweiss.llm.LlmCall
@@ -54,7 +53,6 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import org.slf4j.LoggerFactory
 
 /**
@@ -257,7 +255,7 @@ class AgentLoop(
             try {
                 runRepository?.begin(execution.id, id, chatId, startedAt, reasons)
                 for ((hook, error) in startErrors) recordHookError(hook, "onRunStart", error)
-                emitEvent(AgentEvent.RunStarted(reasons))
+                emitEvent(AgentEvent.RunStarted(reasons, execution.id))
                 lastResult.set(runToResult())
             } catch (error: CancellationException) {
                 // 取消异常要继续往上抛给协程框架
@@ -293,11 +291,11 @@ class AgentLoop(
                 else -> RunResult(null, RunEndReason.FAILED)
             }
             // 锁已经释放，监听器里可以直接调 start() / interrupt()。
-            emitEvent(AgentEvent.RunEnded(result.reason, result.error?.toString(), context.handledUpToSeq))
+            emitEvent(AgentEvent.RunEnded(result.reason, result.error?.toString(), context.handledUpToSeq, execution.id))
             completion.complete(result)
         }
         run = job
-        notifyRunStart(startErrors)
+        notifyRunStart(reasons, startErrors)
         job.start()
         ActiveRun(job, completion)
     }
@@ -398,7 +396,7 @@ class AgentLoop(
 
             // 纯文本直接结束的分支也落一个完整的空结果 step，与工具分支合流到 step 后的 hook 再退出。
             val step = context.beginStep(snapshot, llm.config.model, assistant, result.usage)
-            val toolResults = if (toolCalls.isEmpty()) {
+            val outcomes = if (toolCalls.isEmpty()) {
                 emptyList()
             } else {
                 // 兜底：即使底层实现未先发出 ToolCallDelta，执行工具前也必须处于 ACTING。
@@ -411,7 +409,11 @@ class AgentLoop(
                 }
             }
 
-            val completed = context.completeStep(step, toolResults)
+            val toolResults = outcomes.mapIndexed { index, outcome ->
+                StepEntry.ToolResult(toolCalls[index].callId, outcome.content, outcome.stillWorking)
+            }
+            val ext = collectStepExt(toolCalls, outcomes)
+            val completed = context.completeStep(step.copy(ext = ext), toolResults)
             stepCount++
 
             val stopRequested = runAfterStep(StepCompletion(snapshot, completed, result.usage)) == StepDecision.Stop
@@ -479,8 +481,11 @@ class AgentLoop(
     /**
      * 发起一次模型请求，并把 hook 的重试诉求收敛成一个最终的 [LlmResult]。
      *
+     * 协议层只认 FORCE / NONE；LOCAL_FORCE / LOCAL_NONE 这类「本地约束」由 [AgentHook] 在两个位置介入：
+     * [AgentHook.onLlmEvent] 在流式阶段掐断违规输出，[AgentHook.afterLlmCall] 拿到完整结果后再兜底。
+     *
      * 同一 step 内的重试共用一个 attempt 计数（从 0 开始，即第几次尝试）。重试用掉的 output token
-     * 也累进最终结果的 usage。
+     * 也累进最终结果的 usage，否则模型越爱违规，账面上反而记得越少。
      */
     private suspend fun requestCompletion(snapshot: AgentContext.Snapshot, runId: String): LlmResult {
         var call = LlmCall(
@@ -589,9 +594,9 @@ class AgentLoop(
         )
     }
 
-    private fun notifyRunStart(errors: MutableList<Pair<AgentHook, Throwable>>) {
+    private fun notifyRunStart(reasons: List<RunTrigger>, errors: MutableList<Pair<AgentHook, Throwable>>) {
         for (hook in hooks) {
-            runCatching { hook.onRunStart() }
+            runCatching { hook.onRunStart(reasons) }
                 .onFailure {
                     if (it !is CancellationException) errors.add(hook to it)
                     logger.warn("onRunStart failed: agentId={} hook={}", id, hook::class.java.simpleName, it)
@@ -628,35 +633,27 @@ class AgentLoop(
         val call: LlmOutputContent.ToolCall,
         val tool: AgentTool,
         val arguments: JsonElement,
+        val metadata: JsonObject,
     )
 
     /**
      * 先批量校验本 step 的所有工具调用，再按 [ToolExecutionLane] 调度执行。
      *
-     * [ToolExecutionLane.PRELUDE] 先按模型写出顺序全部执行完毕，再同时启动 [ToolExecutionLane.SERIAL]
-     * （按写出顺序逐个执行）与 [ToolExecutionLane.PARALLEL]（并发执行）。
-     * 后两组之间没有顺序保证，需要顺序的调用由模型在下一个 step 发起。
+     * 同时启动 [ToolExecutionLane.SERIAL]（按写出顺序逐个执行）与 [ToolExecutionLane.PARALLEL]（并发执行）。
+     * 两组之间没有顺序保证，需要顺序的调用由模型在下一个 step 发起。
      * 最终结果仍按模型输出的原始顺序写回，保证 journal 里的 assistant/toolResult 始终配对且顺序稳定。
      */
-    private data class ExecutedToolResult(
-        val callId: String,
-        val content: List<LlmInputContent>,
-        val continuation: ToolContinuation,
-    )
-
     private suspend fun executeTools(
         runId: String,
         seq: Long,
         calls: List<LlmOutputContent.ToolCall>,
         toolsByName: Map<String, AgentTool>,
-    ): List<StepEntry.ToolResult> {
-        val results = AtomicReferenceArray<ExecutedToolResult>(calls.size)
-        val prelude = ArrayList<PreparedToolCall>()
-        val serial = ArrayList<PreparedToolCall>()
-        val parallel = ArrayList<PreparedToolCall>()
+    ): List<ToolOutcome> {
+        val results = AtomicReferenceArray<ToolOutcome>(calls.size)
+        val batch = ArrayList<PreparedToolCall>(calls.size)
 
         suspend fun reject(index: Int, call: LlmOutputContent.ToolCall, message: String, cause: Throwable? = null) {
-            results.set(index, errorToolResult(call.callId, message))
+            results.set(index, ToolOutcome.error(message))
             runRepository?.issue(
                 id, runId, "validation", call.name,
                 cause?.let { ExecutionError.from(it, llm.config.apiKey) }
@@ -665,7 +662,7 @@ class AgentLoop(
             )
         }
 
-        // 逐个校验参数并按泳道分桶
+        // 按模型写出顺序准备本步调用
         for ((index, call) in calls.withIndex()) {
             currentCoroutineContext().ensureActive()
             val tool = toolsByName[call.name]
@@ -674,14 +671,8 @@ class AgentLoop(
                 continue
             }
 
-            val cleanArguments = if (tool.backgroundPolicy is ToolBackgroundPolicy.Enabled && call.arguments is JsonObject) {
-                JsonObject(call.arguments - "original_motivation" - "intention")
-            } else {
-                call.arguments
-            }
-
-            val validationErrors = try {
-                tool.validate(cleanArguments)
+            val preparation = try {
+                tool.prepare(call.arguments)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -696,37 +687,27 @@ class AgentLoop(
                 continue
             }
 
-            if (validationErrors.isNotEmpty()) {
-                logger.warn(
-                    "Tool arguments rejected: agentId={} tool={} callId={} errors={}",
-                    id,
-                    call.name,
-                    call.callId,
-                    validationErrors,
+            when (preparation) {
+                is ToolPreparation.Rejected -> {
+                    reject(index, call, "Arguments do not match schema: ${preparation.errors.joinToString("; ")}")
+                }
+                is ToolPreparation.Ready -> batch += PreparedToolCall(
+                    runId = runId,
+                    seq = seq,
+                    index = index,
+                    call = call,
+                    tool = tool,
+                    arguments = preparation.arguments,
+                    metadata = preparation.metadata,
                 )
-                reject(index, call, "Arguments do not match schema: ${validationErrors.joinToString("; ")}")
-                continue
-            }
-
-            val prepared = PreparedToolCall(
-                runId = runId,
-                seq = seq,
-                index = index,
-                call = call,
-                tool = tool,
-                arguments = cleanArguments,
-            )
-            when (tool.lane) {
-                ToolExecutionLane.PRELUDE -> prelude += prepared
-                ToolExecutionLane.SERIAL -> serial += prepared
-                ToolExecutionLane.PARALLEL -> parallel += prepared
             }
         }
 
-        for (item in prelude) {
-            executePrepared(item, results)
+        if (batch.isNotEmpty()) {
+            val ready = batch.map { ValidatedToolCall(it.call, it.metadata) }
+            for (hook in hooks) runHook(hook, "beforeTools") { it.beforeTools(ready) }
         }
-
+        val (serial, parallel) = batch.partition { it.tool.lane == ToolExecutionLane.SERIAL }
         coroutineScope {
             launch {
                 for (item in serial) {
@@ -740,29 +721,25 @@ class AgentLoop(
             }
         }
 
-        val executed = List(calls.size) { index -> checkNotNull(results.get(index)) }
-        val allDeferred = executed.all { it.continuation == ToolContinuation.DEFER }
-        return executed.map { item ->
-            val stillWorking = when (item.continuation) {
-                ToolContinuation.CONTINUE -> true
-                ToolContinuation.STOP -> false
-                ToolContinuation.DEFER -> allDeferred
-            }
-            StepEntry.ToolResult(
-                callId = item.callId,
-                content = item.content,
-                stillWorking = stillWorking,
-            )
-        }
+        return List(calls.size) { index -> checkNotNull(results.get(index)) }
     }
 
-    private fun errorToolResult(callId: String, message: String): ExecutedToolResult {
-        val outcome = ToolOutcome.error(message, stillWorking = true)
-        return ExecutedToolResult(
-            callId = callId,
-            content = outcome.content,
-            continuation = outcome.continuation,
-        )
+    private suspend fun collectStepExt(
+        calls: List<LlmOutputContent.ToolCall>,
+        outcomes: List<ToolOutcome>,
+    ): JsonObject? {
+        val toolExt = buildMap {
+            outcomes.forEachIndexed { index, outcome ->
+                outcome.ext?.let { put(calls[index].callId, it) }
+            }
+        }
+        val fields = buildMap {
+            for (hook in hooks) {
+                val ext = runHook(hook, "stepExt") { it.stepExt(toolExt) } ?: continue
+                putAll(ext)
+            }
+        }
+        return fields.takeIf { it.isNotEmpty() }?.let(::JsonObject)
     }
 
     //endregion
@@ -771,7 +748,7 @@ class AgentLoop(
 
     private suspend fun executePrepared(
         item: PreparedToolCall,
-        results: AtomicReferenceArray<ExecutedToolResult>,
+        results: AtomicReferenceArray<ToolOutcome>,
     ) {
         currentCoroutineContext().ensureActive()
         val call = item.call
@@ -779,7 +756,7 @@ class AgentLoop(
         val bgWait = backgroundThreshold
         val limited = item.tool.lane == ToolExecutionLane.PARALLEL
 
-        val rawOutcome = if (bgManager != null && bgWait != null && item.tool.backgroundPolicy is ToolBackgroundPolicy.Enabled) {
+        val rawOutcome = if (bgManager != null && bgWait != null && item.tool.backgroundable) {
             if (!limited) {
                 runOrBackground(item, bgManager, bgWait) { executeToolWithEvents(item) }
             } else {
@@ -812,19 +789,12 @@ class AgentLoop(
 
         val finalOutcome = outputLimiter.limitOutcome(call.name, rawOutcome, toolOutputMaxBytes)
 
-        results.set(
-            item.index,
-            ExecutedToolResult(
-                callId = call.callId,
-                content = finalOutcome.content,
-                continuation = finalOutcome.continuation,
-            ),
-        )
+        results.set(item.index, finalOutcome)
     }
 
     /**
      * 可转后台的工具走 [BackgroundTaskManager]：前台窗口内跑完直接返回结果，
-     * 超时则登记为后台任务，返回 [ToolContinuation.STOP] 结果：若同 step 无其他需要继续的工具，
+     * 超时则登记为后台任务，返回 stillWorking=false：若同 step 无其他需要继续的工具，
      * 本轮就此回到 IDLE，等待完成事件、进度心跳或新外部消息再唤醒。
      */
     private suspend fun runOrBackground(
@@ -833,20 +803,10 @@ class AgentLoop(
         foregroundWait: Duration,
         block: suspend () -> ToolOutcome,
     ): ToolOutcome {
-        val policy = item.tool.backgroundPolicy
-        val arguments = item.call.arguments as? JsonObject
-        fun motivation(name: String): String? = (arguments?.get(name) as? JsonPrimitive)
-            ?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
-
-        val resolvedIntention = motivation("intention")
-            ?: (policy as? ToolBackgroundPolicy.Enabled)?.let { enabled ->
-                runCatching { enabled.defaultIntention(item.arguments) }.getOrNull()
-            }
         return when (
             val runResult = manager.runOrBackground(
                 toolName = item.call.name,
-                originalMotivation = motivation("original_motivation"),
-                intention = resolvedIntention,
+                metadata = item.metadata,
                 foregroundWait = foregroundWait,
                 outputMaxBytes = toolOutputMaxBytes,
                 onBackgrounded = { task ->
@@ -886,7 +846,7 @@ class AgentLoop(
         emitEvent(AgentEvent.ToolCallStarted(item.seq, call))
         val started = TimeSource.Monotonic.markNow()
         val outcome = try {
-            item.tool.execute(item.arguments)
+            item.tool.execute(item.arguments, item.metadata)
         } catch (error: Exception) {
             if (error !is CancellationException) {
                 runRepository?.issue(

@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import ink.chyk.edelweiss.config.ModelApiFormat
 import ink.chyk.edelweiss.config.ModelConfig
+import ink.chyk.edelweiss.config.ToolChoice
 import ink.chyk.edelweiss.llm.LlmCall
 import ink.chyk.edelweiss.llm.LlmEvent
 import ink.chyk.edelweiss.llm.LlmInputContent
@@ -43,13 +44,14 @@ class ChatCompletionsApiBehaviorTest {
     private val json = Json
 
     /**
-     * 文档：OpenAPI → ChatCompletionTool。
+     * 文档：OpenAPI → ChatCompletionTool / ChatCompletionToolChoiceOption。
      * https://github.com/openai/openai-openapi/blob/d7c0e715ec6c6a06f9eb8d20cc3d5a0949a7096a/openapi.yaml#L47369-L47413
-     * 行为：tools 必须是 function tool 的标准形状。
+     * 行为：tools 必须是 function tool 的标准形状；强制调用映射为 tool_choice="required"。
      */
     @Test
-    fun `function tools use the standard shape`() = withChatApi(
+    fun `function tools and forced tool choice use the standard shape`() = withChatApi(
         response = completeText("ok"),
+        toolChoice = ToolChoice.FORCE,
     ) { api, requestBodies ->
         val parameters = buildJsonObject {
             put("type", "object")
@@ -81,6 +83,7 @@ class ChatCompletionsApiBehaviorTest {
         assertEquals("get_weather", function["name"]?.jsonPrimitive?.content)
         assertEquals("Get current weather.", function["description"]?.jsonPrimitive?.content)
         assertEquals(parameters, function["parameters"])
+        assertEquals("required", body["tool_choice"]?.jsonPrimitive?.content)
     }
 
     /**
@@ -94,16 +97,18 @@ class ChatCompletionsApiBehaviorTest {
      * https://github.com/openai/openai-openapi/blob/d7c0e715ec6c6a06f9eb8d20cc3d5a0949a7096a/openapi.yaml#L49111-L49137
      * 行为：交错到达的并行 tool_calls delta 必须按 index 聚合；回放时保留
      * assistant.tool_calls 的顺序，并用 role="tool" + tool_call_id 回应每个调用。
+     * MiniMax M4 的后续分片可能重复工具名或给出空 id，仍须保留首个有效 id，避免重复拼接名称。
      */
     @Test
     fun `parallel tool call deltas aggregate and replay with tool messages`() = withChatApi(
         response = chatSse(
             """{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"test","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_01","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}""",
             """{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"test","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_02","type":"function","function":{"name":"get_time","arguments":""}}]},"finish_reason":null}]}""",
-            """{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"location\":"}}]},"finish_reason":null}]}""",
-            """{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"test","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"timezone\":"}}]},"finish_reason":null}]}""",
+            """{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"get_weather","arguments":"{\"location\":"}}]},"finish_reason":null}]}""",
+            """{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"test","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"","function":{"arguments":"{\"timezone\":"}}]},"finish_reason":null}]}""",
             """{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Shanghai\"}"}}]},"finish_reason":null}]}""",
             """{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"test","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"Asia/Shanghai\"}"}}]},"finish_reason":null}]}""",
+            """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"","function":{"arguments":""}}]}}]}""",
             """{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"test","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}""",
         ),
     ) { api, requestBodies ->
@@ -235,68 +240,6 @@ class ChatCompletionsApiBehaviorTest {
         assertEquals("last", replay["reasoning_opaque"]?.jsonPrimitive?.content)
     }
 
-    /**
-     * 兼容行为：部分实现（如 MiniMax M4）在流式 tool_calls 的后续分片里
-     * 继续给出 `"id":""`，不能用它覆盖首个分片里已经拿到的有效 id。
-     * 并行调用中未提供 id 的分片也要保留各自的 id，并让回放时的
-     * tool_call_id 仍能对应上。
-     */
-    @Test
-    fun `blank tool call id in later deltas keeps the first valid id`() = withChatApi(
-        response = chatSse(
-            """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_01","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}""",
-            """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_02","type":"function","function":{"name":"get_time","arguments":""}}]}}]}""",
-            """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"get_weather","arguments":"{\"location\":\"Shanghai\"}"}}]}}]}""",
-            """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"","function":{"arguments":""}}]}}]}""",
-            """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"","function":{"arguments":"{\"timezone\":\"Asia/Shanghai\"}"}}]}}]}""",
-            """{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}""",
-        ),
-    ) { api, requestBodies ->
-        val tools = listOf(
-            LlmTool(name = "get_weather", parameters = buildJsonObject { put("type", "object") }),
-            LlmTool(name = "get_time", parameters = buildJsonObject { put("type", "object") }),
-        )
-        val result = api.execute(
-            LlmCall(messages = listOf(user("weather and time?")), tools = tools),
-        ).toList().completed()
-        val calls = result.content.filterIsInstance<LlmOutputContent.ToolCall>()
-
-        assertEquals(listOf("get_weather", "get_time"), calls.map { it.name })
-        assertEquals(listOf("call_01", "call_02"), calls.map { it.callId })
-        assertEquals("Shanghai", calls[0].arguments.jsonObject["location"]?.jsonPrimitive?.content)
-        assertEquals("Asia/Shanghai", calls[1].arguments.jsonObject["timezone"]?.jsonPrimitive?.content)
-
-        api.execute(
-            LlmCall(
-                messages = listOf(
-                    user("weather and time?"),
-                    LlmMessage.Assistant(result.content),
-                    LlmMessage.ToolResult(
-                        callId = calls[0].callId,
-                        content = listOf(LlmInputContent.Text("sunny")),
-                    ),
-                    LlmMessage.ToolResult(
-                        callId = calls[1].callId,
-                        content = listOf(LlmInputContent.Text("09:00")),
-                    ),
-                ),
-                tools = tools,
-            ),
-        ).toList()
-
-        val messages = requestBodies.last().messages()
-        val replayedCalls = messages.single { it.role() == "assistant" }["tool_calls"]!!
-            .jsonArray.map { it.jsonObject }
-        assertEquals(
-            listOf("call_01", "call_02"),
-            replayedCalls.map { it["id"]?.jsonPrimitive?.content },
-        )
-        assertEquals(
-            listOf("call_01", "call_02"),
-            messages.filter { it.role() == "tool" }.map { it["tool_call_id"]?.jsonPrimitive?.content },
-        )
-    }
-
     @Test
     fun `interrupted streams cannot complete tool calls even with valid arguments`() {
         val tool = """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"ping","arguments":"{}"}}]}}]}"""
@@ -353,6 +296,7 @@ class ChatCompletionsApiBehaviorTest {
     private fun withChatApi(
         response: String,
         developerRole: Boolean? = null,
+        toolChoice: ToolChoice? = null,
         block: suspend (ChatCompletionsApi, List<JsonObject>) -> Unit,
     ) {
         val requestBodies = mutableListOf<JsonObject>()
@@ -376,7 +320,8 @@ class ChatCompletionsApiBehaviorTest {
                     apiKey = "test-key",
                     model = "test-model",
                     apiFormat = ModelApiFormat.CHAT_COMPLETIONS,
-                ).let { if (developerRole == null) it else it.copy(useDeveloperRole = developerRole) },
+                ).let { if (developerRole == null) it else it.copy(useDeveloperRole = developerRole) }
+                    .copy(toolChoice = toolChoice),
                 transport = SseHttpTransport(client),
                 json = json,
             )

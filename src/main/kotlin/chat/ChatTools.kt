@@ -1,11 +1,13 @@
 package ink.chyk.edelweiss.chat
 
 import ink.chyk.edelweiss.adapter.InstantViewAdapter
+import ink.chyk.edelweiss.adapter.MessageEditAdapter
 import ink.chyk.edelweiss.adapter.PlatformApiAdapter
 import ink.chyk.edelweiss.adapter.ReactionAdapter
 import ink.chyk.edelweiss.adapter.telegram.persistence.TelegramInstantViewImageRepository
 import ink.chyk.edelweiss.agent.Agent
 import ink.chyk.edelweiss.agent.AgentSpec
+import ink.chyk.edelweiss.agent.subagent.spawnAgentTool
 import ink.chyk.edelweiss.agent.tool.AgentTool
 import ink.chyk.edelweiss.agent.tool.ToolOutputLimiter
 import ink.chyk.edelweiss.chat.tools.ChatImageLoader
@@ -13,26 +15,24 @@ import ink.chyk.edelweiss.chat.tools.StaySilentTool
 import ink.chyk.edelweiss.chat.tools.StaySilentWithReasonTool
 import ink.chyk.edelweiss.chat.tools.askAboutImageTool
 import ink.chyk.edelweiss.chat.tools.downloadAttachmentTool
-import ink.chyk.edelweiss.chat.tools.enterFocusTool
 import ink.chyk.edelweiss.chat.tools.platformApiTool
 import ink.chyk.edelweiss.chat.tools.reactMessageTool
 import ink.chyk.edelweiss.chat.tools.readImageTool
-import ink.chyk.edelweiss.chat.tools.sendmessage.ConcessionGuard
 import ink.chyk.edelweiss.chat.tools.sendmessage.DefensiveWritingGuard
 import ink.chyk.edelweiss.chat.tools.sendmessage.MessageLengthGuard
-import ink.chyk.edelweiss.chat.tools.sendmessage.QueshiGuard
-import ink.chyk.edelweiss.chat.tools.sendmessage.RigidContrastGuard
 import ink.chyk.edelweiss.chat.tools.sendmessage.SendMessageHook
+import ink.chyk.edelweiss.chat.tools.sendmessage.editMessageTool
 import ink.chyk.edelweiss.chat.tools.sendmessage.sendMessageTool
-import ink.chyk.edelweiss.history.queryHistoryTool
 import ink.chyk.edelweiss.config.WebFetchBackendConfig
 import ink.chyk.edelweiss.config.WebSearchProviderConfig
+import ink.chyk.edelweiss.history.queryHistoryTool
 import ink.chyk.edelweiss.integrations.mcp.McpClientManager
 import ink.chyk.edelweiss.integrations.mcp.mcpTools
 import ink.chyk.edelweiss.llm.SystemOneClient
 import ink.chyk.edelweiss.media.MediaCache
 import ink.chyk.edelweiss.media.MediaDescriber
 import ink.chyk.edelweiss.runtime.WorkspaceRuntime
+import ink.chyk.edelweiss.tools.WorkTool
 import ink.chyk.edelweiss.tools.bashTool
 import ink.chyk.edelweiss.tools.web.DeepSeekLink
 import ink.chyk.edelweiss.tools.web.DeepSeekSearchProvider
@@ -60,7 +60,7 @@ data class ChatToolGroups(
  * 按单个聊天会话的配置与适配器能力，装配该会话 agent 可用的全部工具。
  *
  * 由 [AgentSpec.tools] 在 agent 的壳建好之后调用，工具因此拿得到 [agent]：
- * `enter_focus` 和 `send_message` 的各个 guard 读写的是 [Agent.tempStates] 里本次运行的状态。
+ * `send_message` 的各个 guard 读写的是 [Agent.tempStates] 里本次运行的状态。
  */
 fun chatTools(
     agent: Agent,
@@ -84,7 +84,7 @@ fun chatTools(
     mediaDescriber = mediaDescriber,
     systemOneClient = systemOneClient,
     mcpManager = mcpManager,
-).all()
+).all().map { if (it is WorkTool) ChatWorkTool(it) else it }
 
 /** 装配聊天工具并保留「共享 / 聊天专属」的分组，供聊天与子代理分别取用。 */
 fun chatToolGroups(
@@ -120,13 +120,18 @@ fun chatToolGroups(
         )
     }
     val chatOnly = buildList {
+        agent.subagents?.let { add(ChatWorkTool(spawnAgentTool(it))) }
+        val hooks = buildSendMessageHooks(session, systemOneClient)
         add(
             sendMessageTool(
                 agent, session.adapter, workspaceRuntime, session.messageIds, session.events,
-                buildSendMessageHooks(session, systemOneClient),
+                hooks,
             ),
         )
 
+        if (session.adapter is MessageEditAdapter) {
+            add(editMessageTool(agent, session.adapter, session.messageIds, session.events, hooks))
+        }
         if (session.adapter is ReactionAdapter) {
             add(
                 reactMessageTool(
@@ -160,8 +165,6 @@ fun chatToolGroups(
             add(readImageTool(describer, imageLoader, imageConfig.model, imageConfig.pixelBudget))
             add(askAboutImageTool(describer, imageLoader, imageConfig.model, imageConfig.pixelBudget))
         }
-
-        add(enterFocusTool(agent))
 
         add(
             if (toolsConfig.staySilent.recordReason) {
@@ -208,12 +211,8 @@ private fun buildSendMessageHooks(
     systemOneClient: SystemOneClient?,
 ): List<SendMessageHook> = buildList {
     val sendCfg = session.chatConfig.tools.sendMessage
-    val humanCfg = session.chatConfig.humanLikeness
     sendCfg.maxBytes?.let { add(MessageLengthGuard(it)) }
-    if (humanCfg.rejectQueshi) add(QueshiGuard())
-    if (humanCfg.rejectConcession) add(ConcessionGuard())
-    if (humanCfg.rejectRigidContrast) add(RigidContrastGuard())
-    if (humanCfg.rejectDefensiveWriting && systemOneClient != null) {
+    if (session.chatConfig.humanLikeness.rejectDefensiveWriting && systemOneClient != null) {
         add(DefensiveWritingGuard(systemOneClient, session::reviewMessages))
     }
     add(session.humanLikenessTracker)

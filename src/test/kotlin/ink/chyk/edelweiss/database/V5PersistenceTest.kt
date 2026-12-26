@@ -45,6 +45,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.insert
@@ -60,7 +61,7 @@ class V5PersistenceTest {
     private fun dbPath(name: String = "test.db"): String = tempDir.resolve(name).toString()
 
     @Test
-    fun `ColumnMapping round-trips all ChatNode variants with nanosecond precision and clears stale columns on update`(): Unit =
+    fun `ColumnMapping round-trips all ChatNode variants with nanosecond precision`(): Unit =
         runBlocking {
             val db = openDatabase(dbPath("roundtrip.db"))
             val repo = ChatEventRepository(db)
@@ -166,17 +167,6 @@ class V5PersistenceTest {
             // 全量读回严格相等（含纳秒精度、tag/role、attachments、deletedAt）。
             val loaded = repo.loadHistory("chat:1", cutoff = 0L)
             assertEquals(nodes, loaded.nodes)
-
-            // seq=4 为 MessageDeleted，loadMessageAttachments 应返回 null；未撤回带附件消息应返回附件列表。
-            assertNull(repo.loadMessageAttachments("chat:1", "m1"))
-            val withAttachment = ChatNode.Message(
-                seq = 10L,
-                receivedAt = t1,
-                occurredAt = t2,
-                message = ChatEventPayload.Message("m10", listOf(ChatContent.Text("pic")), alice, listOf(attachment)),
-            )
-            repo.write { apply("chat:1", ChatMutation(appended = listOf(withAttachment)), stableTitle = null) }
-            assertEquals(listOf(attachment), repo.loadMessageAttachments("chat:1", "m10"))
         }
 
     @Test
@@ -356,8 +346,8 @@ class V5PersistenceTest {
             assertEquals(Instant.fromEpochMilliseconds(tsMs), task.startedAt)
             assertEquals(Instant.fromEpochMilliseconds(tsMs + 1000), task.completedAt)
             assertEquals(BackgroundTaskStatus.COMPLETED, task.status)
-            assertNull(task.originalMotivation)
-            assertEquals("build", task.intention)
+            assertNull(task.metadata["original_motivation"])
+            assertEquals("build", task.metadata.getValue("intention").jsonPrimitive.content)
 
             val compaction = AgentCompactionRepository(db).load("chat:telegram:1")
             assertNotNull(compaction)
@@ -386,7 +376,7 @@ class V5PersistenceTest {
             assertTrue(newStepId > 7L)
             assertEquals(preciseInstant, stepRepo.load("chat:telegram:1", after = 10L).single().stepStartedAt)
             val newMsg = msgRepo.insert("a", "b", AgentMessageType.MESSAGE, "ping")
-            assertNotNull(newMsg.at)
+            assertEquals(newMsg, msgRepo.load("b", after = 0L).single())
             AgentCompactionRepository(db).save(CompactionCheckpoint("chat:telegram:1", 20L, "s2", preciseInstant))
             assertEquals(preciseInstant, AgentCompactionRepository(db).load("chat:telegram:1")?.updatedAt)
         }

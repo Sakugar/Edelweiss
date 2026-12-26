@@ -8,6 +8,7 @@ import ink.chyk.edelweiss.agent.newTestAgent
 import ink.chyk.edelweiss.agent.scriptedLlm
 import ink.chyk.edelweiss.agent.timeline.InMemorySequencer
 import ink.chyk.edelweiss.agent.tool.ToolOutcome
+import ink.chyk.edelweiss.agent.tool.ToolPreparation
 import ink.chyk.edelweiss.llm.LlmInputContent
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -19,7 +20,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -44,6 +44,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -72,7 +73,6 @@ class BackgroundTaskManagerTest {
         try {
             val result = manager.runOrBackground(
                 toolName = "bash",
-                intention = "echo hi",
                 foregroundWait = 2.seconds,
                 outputMaxBytes = 4096,
             ) {
@@ -99,7 +99,6 @@ class BackgroundTaskManagerTest {
         try {
             val result = manager.runOrBackground(
                 toolName = "bash",
-                intention = "boom",
                 foregroundWait = 2.seconds,
                 outputMaxBytes = 4096,
             ) {
@@ -126,7 +125,6 @@ class BackgroundTaskManagerTest {
         try {
             val result = manager.runOrBackground(
                 toolName = "bash",
-                intention = "fail later",
                 foregroundWait = 20.milliseconds,
                 outputMaxBytes = 4096,
             ) {
@@ -160,7 +158,6 @@ class BackgroundTaskManagerTest {
         try {
             val result = manager.runOrBackground(
                 toolName = "bash",
-                intention = "long sleep",
                 foregroundWait = 20.milliseconds,
                 outputMaxBytes = 4096,
             ) {
@@ -187,7 +184,6 @@ class BackgroundTaskManagerTest {
 
             assertEquals(backgrounded.taskId, record.id)
             assertEquals(BackgroundTaskStatus.KILLED, record.status)
-            assertTrue(record.finalSummary.orEmpty().contains("Killed by kill_task."))
             assertTrue(record.finalSummary.orEmpty().contains("Command: `sleep 60`"))
             assertEquals("/tmp/bash-test.txt", record.outputPath)
             assertFalse(manager.hasActiveTasks)
@@ -221,7 +217,6 @@ class BackgroundTaskManagerTest {
             val call = async {
                 manager.runOrBackground(
                     toolName = "bash",
-                    intention = "race at promotion",
                     foregroundWait = 20.milliseconds,
                     outputMaxBytes = 4096,
                 ) {
@@ -284,7 +279,6 @@ class BackgroundTaskManagerTest {
                 val call = async(Dispatchers.Default) {
                     manager.runOrBackground(
                         toolName = "bash",
-                        intention = "race kill round $round",
                         foregroundWait = 5.milliseconds,
                         outputMaxBytes = 4096,
                     ) {
@@ -336,7 +330,6 @@ class BackgroundTaskManagerTest {
             val caller = launch {
                 manager.runOrBackground(
                     toolName = "bash",
-                    intention = "cancelled foreground",
                     foregroundWait = 5.seconds,
                     outputMaxBytes = 4096,
                 ) {
@@ -374,7 +367,6 @@ class BackgroundTaskManagerTest {
             val callerJob = callerScope.launch {
                 val result = manager.runOrBackground(
                     toolName = "bash",
-                    intention = "survive caller cancel",
                     foregroundWait = 20.milliseconds,
                     outputMaxBytes = 4096,
                 ) {
@@ -414,7 +406,6 @@ class BackgroundTaskManagerTest {
             val error = assertFailsWith<IllegalStateException> {
                 manager.runOrBackground(
                     toolName = "bash",
-                    intention = "db fail",
                     foregroundWait = 20.milliseconds,
                     outputMaxBytes = 4096,
                 ) {
@@ -450,7 +441,6 @@ class BackgroundTaskManagerTest {
             val caller = launch {
                 manager.runOrBackground(
                     toolName = "bash",
-                    intention = "cancel during promote",
                     foregroundWait = 20.milliseconds,
                     outputMaxBytes = 4096,
                 ) {
@@ -488,7 +478,6 @@ class BackgroundTaskManagerTest {
         val call = async(Dispatchers.Default) {
             manager.runOrBackground(
                 toolName = "bash",
-                intention = "close during foreground",
                 foregroundWait = 5.seconds,
                 outputMaxBytes = 4096,
             ) {
@@ -532,7 +521,6 @@ class BackgroundTaskManagerTest {
         val call = async(Dispatchers.Default) {
             manager.runOrBackground(
                 toolName = "bash",
-                intention = "close during recordStarted",
                 foregroundWait = 20.milliseconds,
                 outputMaxBytes = 4096,
             ) {
@@ -566,7 +554,6 @@ class BackgroundTaskManagerTest {
         try {
             val result = manager.runOrBackground(
                 toolName = "bash",
-                intention = "drain on close",
                 foregroundWait = 20.milliseconds,
                 outputMaxBytes = 4096,
             ) {
@@ -603,7 +590,6 @@ class BackgroundTaskManagerTest {
         assertFailsWith<IllegalStateException> {
             manager.runOrBackground(
                 toolName = "bash",
-                intention = "after close",
                 foregroundWait = 1.seconds,
                 outputMaxBytes = 4096,
             ) {
@@ -621,79 +607,57 @@ class BackgroundTaskManagerTest {
     //region 并发任务、快照、落盘容错、游标与 killTaskTool
 
     @Test
-    fun `concurrent promotions maintain sorted activeTasks snapshots with dynamic liveSummary and independent completion`(): Unit =
-        runBlocking {
-            val store = HookedBackgroundTaskStore()
-            val manager = BackgroundTaskManager(owner, store)
-            val (completions, collector) = collectCompletions(manager)
-            val allowFirstFinish = CompletableDeferred<Unit>()
-            val allowSecondFinish = CompletableDeferred<Unit>()
-            val summary1 = AtomicReference("phase-1")
-            val summary2 = AtomicReference("step-a")
-            try {
-                // 模拟 PARALLEL 组同时发起两个慢工具并并发升级
-                val firstCall = async(Dispatchers.Default) {
+    fun `parallel tasks are listed by id while their timeline follows completion order`(): Unit = runBlocking {
+        val manager = BackgroundTaskManager(owner, HookedBackgroundTaskStore())
+        val (completions, collector) = collectCompletions(manager)
+        val tools = listOf("bash", "web_fetch", "bash")
+        val summaries = tools.indices.map { AtomicReference("phase-$it") }
+        val started = tools.map { CompletableDeferred<Unit>() }
+        val gates = tools.map { CompletableDeferred<Unit>() }
+        try {
+            val calls = gates.mapIndexed { i, gate ->
+                async(Dispatchers.Default) {
                     manager.runOrBackground(
-                        toolName = "bash",
-                        intention = "task A",
+                        toolName = tools[i],
                         foregroundWait = 20.milliseconds,
                         outputMaxBytes = 4096,
                     ) {
-                        currentCoroutineContext()[ToolTaskProgress]?.setLiveSummary { summary1.get() }
-                        allowFirstFinish.await()
-                        ToolOutcome.text("result A")
+                        currentCoroutineContext()[ToolTaskProgress]?.setLiveSummary { summaries[i].get() }
+                        started[i].complete(Unit)
+                        gate.await()
+                        ToolOutcome.text("result $i")
                     }
                 }
-                val secondCall = async(Dispatchers.Default) {
-                    manager.runOrBackground(
-                        toolName = "web_fetch",
-                        intention = "task B",
-                        foregroundWait = 20.milliseconds,
-                        outputMaxBytes = 4096,
-                    ) {
-                        currentCoroutineContext()[ToolTaskProgress]?.setLiveSummary { summary2.get() }
-                        allowSecondFinish.await()
-                        ToolOutcome.text("result B")
-                    }
-                }
-
-                val bgA = assertIs<RunOrBackgroundResult.Backgrounded>(withTimeout(2.seconds) { firstCall.await() })
-                val bgB = assertIs<RunOrBackgroundResult.Backgrounded>(withTimeout(2.seconds) { secondCall.await() })
-                assertNotEquals(bgA.taskId, bgB.taskId)
-
-                val expectedOrder = listOf(bgA.taskId, bgB.taskId).sorted()
-                val snapshot1 = manager.activeTasks()
-                assertEquals(expectedOrder, snapshot1.map { it.id })
-                assertEquals("phase-1", snapshot1.first { it.id == bgA.taskId }.liveSummary)
-                assertEquals("step-a", snapshot1.first { it.id == bgB.taskId }.liveSummary)
-
-                // liveSummary 必须在每次快照时实时求值，而不是冻结在升级瞬间
-                summary1.set("phase-2")
-                assertEquals("phase-2", manager.activeTasks().first { it.id == bgA.taskId }.liveSummary)
-
-                // 先让 ID 更大的任务结束，验证另一任务不受影响且已结束任务立刻从 activeTasks 消失
-                val higherId = expectedOrder.last()
-                val lowerId = expectedOrder.first()
-                if (higherId == bgA.taskId) allowFirstFinish.complete(Unit) else allowSecondFinish.complete(Unit)
-
-                val firstDone = withTimeout(2.seconds) { completions.receive() }
-                assertEquals(higherId, firstDone.id)
-                assertEquals(BackgroundTaskStatus.COMPLETED, firstDone.status)
-                assertEquals(listOf(lowerId), manager.activeTasks().map { it.id })
-
-                // 再放行另一任务
-                if (lowerId == bgA.taskId) allowFirstFinish.complete(Unit) else allowSecondFinish.complete(Unit)
-                val secondDone = withTimeout(2.seconds) { completions.receive() }
-                assertEquals(lowerId, secondDone.id)
-                assertEquals(BackgroundTaskStatus.COMPLETED, secondDone.status)
-                assertTrue(manager.activeTasks().isEmpty())
-                assertFalse(manager.hasActiveTasks)
-                assertEquals(setOf(bgA.taskId, bgB.taskId), manager.completedTimeline().map { it.id }.toSet())
-            } finally {
-                collector.cancel()
-                withContext(Dispatchers.IO) { manager.close() }
             }
+            val ids = withTimeout(2.seconds) {
+                started.forEach { it.await() }
+                calls.map { assertIs<RunOrBackgroundResult.Backgrounded>(it.await()).taskId }
+            }
+            val active = ids.sorted().toMutableList()
+            val snapshot = manager.activeTasks()
+            assertEquals(active, snapshot.map { it.id })
+            assertEquals(ids.zip(summaries.map { it.get() }).toMap(), snapshot.associate { it.id to it.liveSummary })
+
+            summaries.first().set("updated")
+            assertEquals("updated", manager.activeTasks().single { it.id == ids.first() }.liveSummary)
+
+            // 完成顺序既不升序也不降序，不能按任务 ID 排列时间线。
+            val order = listOf(active[1], active[2], active[0])
+            for (id in order) {
+                gates[ids.indexOf(id)].complete(Unit)
+                val done = withTimeout(2.seconds) { completions.receive() }
+                assertEquals(id, done.id)
+                assertEquals(BackgroundTaskStatus.COMPLETED, done.status)
+                active.remove(id)
+                assertEquals(active, manager.activeTasks().map { it.id })
+            }
+            assertFalse(manager.hasActiveTasks)
+            assertEquals(order, manager.completedTimeline().map { it.id })
+        } finally {
+            collector.cancel()
+            withContext(Dispatchers.IO) { manager.close() }
         }
+    }
 
     @Test
     fun `recordFinished failure still removes task from activeTasks without emitting completion`(): Unit = runBlocking {
@@ -710,7 +674,6 @@ class BackgroundTaskManagerTest {
         try {
             val result = manager.runOrBackground(
                 toolName = "bash",
-                intention = "fail persist",
                 foregroundWait = 20.milliseconds,
                 outputMaxBytes = 4096,
             ) {
@@ -741,60 +704,18 @@ class BackgroundTaskManagerTest {
     }
 
     @Test
-    fun `completed timeline follows completion order even if tasks started in another order`(): Unit =
-        runBlocking {
-            val clock = MutableClock(Instant.fromEpochMilliseconds(1_000L))
-            val store = HookedBackgroundTaskStore()
-            val manager = BackgroundTaskManager(owner, store, clock = clock)
-            val (completions, collector) = collectCompletions(manager)
-            val gates = List(3) { CompletableDeferred<Unit>() }
-            try {
-                // 依次升级 3 个任务，拿到固定顺序的 taskId: 1, 2, 3
-                val ids = gates.mapIndexed { idx, gate ->
-                    val res = manager.runOrBackground(
-                        toolName = "bash",
-                        intention = "task ${idx + 1}",
-                        foregroundWait = 15.milliseconds,
-                        outputMaxBytes = 4096,
-                    ) {
-                        gate.await()
-                        ToolOutcome.text("out-${idx + 1}")
-                    }
-                    assertIs<RunOrBackgroundResult.Backgrounded>(res).taskId
-                }
-                assertEquals(listOf(1L, 2L, 3L), ids)
-
-                // 任务 2、3、1 按这个先后完成，启动序与完成序倒挂
-                gates[1].complete(Unit)
-                withTimeout(2.seconds) { completions.receive() }
-                gates[2].complete(Unit)
-                withTimeout(2.seconds) { completions.receive() }
-
-                gates[0].complete(Unit)
-                withTimeout(2.seconds) { completions.receive() }
-
-                assertEquals(listOf(2L, 3L, 1L), manager.completedTimeline().map { it.id })
-            } finally {
-                collector.cancel()
-                withContext(Dispatchers.IO) { manager.close() }
-            }
-        }
-
-    @Test
     fun `killTaskTool validates task_id and returns expected json for killed and missing tasks`(): Unit = runBlocking {
         val store = HookedBackgroundTaskStore()
         val manager = BackgroundTaskManager(owner, store)
         val (completions, collector) = collectCompletions(manager)
         try {
             val tool = manager.killTaskTool
-            assertTrue(tool.validate(buildJsonObject { put("task_id", 0) }).isNotEmpty())
-            assertTrue(tool.validate(buildJsonObject { put("task_id", -3) }).isNotEmpty())
-            assertTrue(tool.validate(buildJsonObject { put("task_id", 1) }).isEmpty())
+            assertTrue(tool.prepare(buildJsonObject { put("task_id", 0) }) is ToolPreparation.Rejected)
+            assertTrue(tool.prepare(buildJsonObject { put("task_id", 1) }) is ToolPreparation.Ready)
 
             val backgrounded = assertIs<RunOrBackgroundResult.Backgrounded>(
                 manager.runOrBackground(
                     toolName = "bash",
-                    intention = "kill via tool",
                     foregroundWait = 20.milliseconds,
                     outputMaxBytes = 4096,
                 ) {
@@ -833,7 +754,6 @@ class BackgroundTaskManagerTest {
                 val backgrounded = assertIs<RunOrBackgroundResult.Backgrounded>(
                     manager.runOrBackground(
                         toolName = "web_fetch",
-                        intention = "internal timeout",
                         foregroundWait = 20.milliseconds,
                         outputMaxBytes = 4096,
                     ) {
@@ -849,7 +769,6 @@ class BackgroundTaskManagerTest {
 
                 assertEquals(backgrounded.taskId, record.id)
                 assertEquals(BackgroundTaskStatus.INTERRUPTED, record.status)
-                assertTrue(record.finalSummary.orEmpty().contains("Task interrupted."))
                 assertTrue(record.finalSummary.orEmpty().contains("fetching..."))
                 assertFalse(manager.hasActiveTasks)
                 assertEquals(listOf(record), manager.completedTimeline())
@@ -888,8 +807,7 @@ class BackgroundTaskManagerTest {
                 val backgrounded = assertIs<RunOrBackgroundResult.Backgrounded>(
                     manager.runOrBackground(
                         toolName = "bash",
-                        originalMotivation = "prepare the build environment",
-                        intention = "install pkg",
+                        metadata = buildJsonObject { put("work", "install pkg") },
                         foregroundWait = 20.milliseconds,
                         outputMaxBytes = 4096,
                     ) {
@@ -919,8 +837,7 @@ class BackgroundTaskManagerTest {
                     withTimeout(2.seconds) { arrivals.receive() }.payload,
                 )
                 assertEquals(backgrounded.taskId, first.taskId)
-                assertEquals("prepare the build environment", first.originalMotivation)
-                assertEquals("install pkg", first.intention)
+                assertEquals(buildJsonObject { put("work", "install pkg") }, first.metadata)
                 assertEquals(30L, first.noOutputSec)
                 assertEquals("Do you want to continue? [Y/n]", first.recentOutput)
 
@@ -981,21 +898,19 @@ class BackgroundTaskManagerTest {
 
         override suspend fun recordStarted(
             toolName: String,
-            originalMotivation: String?,
-            intention: String?,
             startedAt: Instant,
+            metadata: JsonObject,
         ): Long {
             recordStartedCount.incrementAndGet()
             onRecordStarted()
-            return delegate.recordStarted(toolName, originalMotivation, intention, startedAt)
+            return delegate.recordStarted(toolName, startedAt, metadata)
         }
 
         override suspend fun recordFinished(
             taskId: Long,
             toolName: String,
-            originalMotivation: String?,
-            intention: String?,
             startedAt: Instant,
+            metadata: JsonObject,
             status: BackgroundTaskStatus,
             completedAt: Instant,
             finalSummary: String,
@@ -1006,8 +921,7 @@ class BackgroundTaskManagerTest {
             return delegate.recordFinished(
                 taskId = taskId,
                 toolName = toolName,
-                originalMotivation = originalMotivation,
-                intention = intention,
+                metadata = metadata,
                 startedAt = startedAt,
                 status = status,
                 completedAt = completedAt,

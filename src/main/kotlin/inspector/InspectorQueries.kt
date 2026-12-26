@@ -3,9 +3,13 @@ package ink.chyk.edelweiss.inspector
 import ink.chyk.edelweiss.EdelweissApp
 import ink.chyk.edelweiss.adapter.*
 import ink.chyk.edelweiss.agent.Agent
+import ink.chyk.edelweiss.agent.AgentEvent
+import ink.chyk.edelweiss.agent.RunEndReason
+import ink.chyk.edelweiss.agent.timeline.StepStatus
 import ink.chyk.edelweiss.agent.tool.toLlmTool
 import ink.chyk.edelweiss.chat.ChatAgentScheduler
 import ink.chyk.edelweiss.chat.ChatSession
+import ink.chyk.edelweiss.llm.persistence.ModelUsageBucket
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -153,31 +157,33 @@ internal class InspectorQueries(private val app: EdelweissApp) {
         return Topology(nodes, edges)
     }
 
-    suspend fun models(hours: Int): JsonObject {
+    data class Usage(val start: Long, val end: Long, val buckets: List<ModelUsageBucket>)
+
+    suspend fun usage(hours: Int): Usage {
         val end = (Clock.System.now().epochSeconds / 3600 + 1) * 3600
         val start = end - hours * 3600L
         val usage = app.modelRequests.usage(fromHourNs = start * 1_000_000_000, untilHourNs = end * 1_000_000_000)
+        return Usage(start, end, usage)
+    }
+
+    fun models(usage: Usage, previous: Usage? = null): JsonObject {
+        val known = previous?.takeIf { it.start == usage.start }?.buckets?.toHashSet()
         return buildJsonObject {
-            put("start", start)
-            put("end", end)
-            putJsonObject("models") {
-                for ((key, config) in app.config.models) {
-                    putJsonObject(key) {
-                        put("name", config.model)
-                        put("format", config.apiFormat.name)
-                        put("contextWindowTokens", config.contextWindowTokens)
-                    }
-                }
+            if (known == null) {
+                put("start", usage.start)
+                put("end", usage.end)
+                put("models", modelInfo)
             }
-            putJsonArray("buckets") {
-                for (bucket in usage) {
+            putJsonArray(if (known == null) "buckets" else "changedBuckets") {
+                for (bucket in usage.buckets) {
+                    if (known != null && bucket in known) continue
                     addJsonObject {
                         put("chatId", bucket.chatId)
                         put("modelKey", bucket.modelKey)
                         put("hour", bucket.hourStartNs / 1_000_000_000)
                         put("calls", bucket.calls)
-                    put("failures", bucket.failures)
-                    put("retries", bucket.retries)
+                        put("failures", bucket.failures)
+                        put("retries", bucket.retries)
                         put("inputTokens", bucket.inputTokens)
                         put("outputTokens", bucket.outputTokens)
                         put("cacheReadTokens", bucket.cacheReadTokens)
@@ -185,6 +191,16 @@ internal class InspectorQueries(private val app: EdelweissApp) {
                         put("cacheMeasuredCalls", bucket.cacheMeasuredCalls)
                     }
                 }
+            }
+        }
+    }
+
+    private val modelInfo = buildJsonObject {
+        for ((key, config) in app.config.models) {
+            putJsonObject(key) {
+                put("name", config.model)
+                put("format", config.apiFormat.name)
+                put("contextWindowTokens", config.contextWindowTokens)
             }
         }
     }
@@ -258,6 +274,44 @@ internal class InspectorQueries(private val app: EdelweissApp) {
         put("attempt", request?.attempt)
         put("activeTasks", json(agent.activeBackgroundTasks))
         put("tools", json(agent.tools.map { it.toLlmTool() }))
+    }
+
+    suspend fun records(update: InspectorEvent): JsonObject? {
+        val id = update.agentId ?: return null
+        val event = update.event
+        if (event is AgentEvent.RequestDelta) return null
+        return buildJsonObject {
+            when (event) {
+                is AgentEvent.RunStarted -> {
+                    val run = app.agentRuns.latest(id, limit = 1, runId = event.runId).firstOrNull() ?: return null
+                    put("run", json(run))
+                    put("errors", json(app.agentRuns.errors(id, runIds = listOf(event.runId))))
+                }
+                is AgentEvent.RunEnded -> {
+                    val run = app.agentRuns.latest(id, limit = 1, runId = event.runId).firstOrNull() ?: return null
+                    put("run", json(run))
+                    if (event.reason == RunEndReason.INTERRUPTED) {
+                        if (app.agentRegistry.find(id)?.persistJournal == false) {
+                            put("discardPending", true)
+                        } else {
+                            val step = app.agentSteps.latest(id, before = null, limit = 1).firstOrNull()
+                            if (step?.status == StepStatus.ABORTED && step.stepStartedAt >= run.startedAt)
+                                put("abortedStep", json(step))
+                        }
+                    }
+                }
+                is AgentEvent.RequestRetried -> requestRecord(id, event.seq, event.attempt)
+                is AgentEvent.RequestFailed, is AgentEvent.CompactionFailed -> Unit
+                else -> return null
+            }
+            if (event is AgentEvent.RequestFailed || event is AgentEvent.RequestRetried ||
+                event is AgentEvent.CompactionFailed || event is AgentEvent.RunEnded
+            ) put("failure", json(app.modelRequests.lastFailures(listOf(id))[id]))
+        }
+    }
+
+    private suspend fun JsonObjectBuilder.requestRecord(id: String, seq: Long, attempt: Int) {
+        put("requests", json(app.modelRequests.latest(agentId = id, seq = seq, attempt = attempt, limit = 1)))
     }
 
     suspend fun steps(id: String, before: Long?, limit: Int): JsonObject? {

@@ -65,7 +65,7 @@ data class SubagentSpec(
 - **持有者必须持久化**。收件箱的 `seq` 来自数据库的全局时钟；纯内存 agent 的时间线用进程内的序号源。两者混进同一个 `AgentContext`，归并顺序会乱。
 - **子代理的压缩策略必填**。没有压缩策略的 agent 超过模型窗口会被 `ContextBudgetHook` 摘掉，父代理收不到任何消息。
 - **省略的字段从持有者来**。管理器创建时记下持有者配方的 `model` 和 `backgroundThreshold`，子代理配方里这两项为 null 时用记下的值。`backgroundThreshold` 为 null 就没有后台任务，也不会附 `kill_task`。
-- **聊天侧怎么拼**。`ChatSession` 按 `chat.subagents` 配置拼出 `SubagentSpec`：阈值和保留窗口取 `chat.compaction`，摘要提示词用默认的交接摘要。
+- **聊天侧怎么拼**。`ChatSession` 按 `chat.subagents` 配置拼出 `SubagentSpec`：阈值和保留窗口取 `chat.compaction`，摘要提示词用默认的交接摘要，`forcedSummaryTool` 固定借 `message_agent` 的 `message` 参数。子代理的工具表里一定有 `message_agent`，模型配了 `ToolChoice.FORCE` 时摘要才有地方放。
 
 **`Agent` 持有它们，并负责关闭和淘汰判定。**
 
@@ -236,7 +236,7 @@ object AgentMessagesTable : Table("agent_messages") {
 
 | 工具 | 装配给 | 入参 | 返回 | `stillWorking` |
 | --- | --- | --- | --- | --- |
-| `spawn_agent` | 持有者 | `task`（必填）、`context`、`expected_output` | `{ agent_id }` | 恒为 `true`，持有者继续本回合 |
+| `spawn_agent` | 持有者 | `task_basis`（仅主聊天 agent 必填，子代理不含此参数）、`task`（必填）、`context`、`expected_output` | `{ agent_id }` | 恒为 `true`，持有者继续本回合 |
 | `message_agent` | 持有者与子代理 | `to`、`message`、`still_working` | `{ ok }` | 取模型的 `still_working`，默认 `false`：不需要对方回信 |
 
 - `to` 写 `parent`，或持有者某个子代理的 id。顶层 agent 写 `parent` 会报错。
@@ -254,7 +254,7 @@ object AgentMessagesTable : Table("agent_messages") {
 聊天 agent 的 `chatTools` 拆成两组，`SubagentSpec.tools` 只给第一组：
 
 - **共享工具**：`bash`（可转后台，框架自动附带 `kill_task`）、`web_search`、`web_fetch`、MCP 工具。
-- **聊天专属工具**：`send_message`、`react_message`、`stay_silent`、`enter_focus`、`sleep`、`download_attachment`、`read_image`、`ask_about_image`。
+- **聊天专属工具**：`send_message`、`react_message`、`stay_silent`、`sleep`、`download_attachment`、`read_image`、`ask_about_image`。
 
 子代理拿不到聊天记录，也拿不到任何能对外发言的工具。
 
@@ -289,7 +289,7 @@ object AgentMessagesTable : Table("agent_messages") {
 ![创建、回信与再唤醒](images/subagent-message-flow.svg)
 
 ```text
-t0    [持有者 step N] 模型调用 spawn_agent(task = "查一下 X 的定价")
+t0    [持有者 step N] 模型调用 spawn_agent(task_basis = "assigned", task = "查一下 X 的定价")
       ├─ SubagentManager：持有者正在关闭 → 工具返回错误，结束
       ├─ insertTask(from = chat:C, content = …) → AgentMessage(to = sa-417, …)；mailbox.addChild(sa-417)
       ├─ registry.getOrCreate("sa-417", parentMailbox = 持有者的信箱) { 子代理配方 }

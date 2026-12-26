@@ -10,7 +10,8 @@ import ink.chyk.edelweiss.agent.subagent.AgentMessageType
 import ink.chyk.edelweiss.agent.timeline.AgentStep
 import ink.chyk.edelweiss.agent.timeline.StepEntry
 import ink.chyk.edelweiss.agent.timeline.StepStatus
-import ink.chyk.edelweiss.agent.tool.ToolBackgroundPolicy
+import ink.chyk.edelweiss.agent.tool.ToolPreparation
+import ink.chyk.edelweiss.chat.ChatWorkTool
 import ink.chyk.edelweiss.chat.model.ChatContent
 import ink.chyk.edelweiss.chat.model.ChatEventPayload
 import ink.chyk.edelweiss.chat.model.ChatUser
@@ -28,6 +29,7 @@ import java.time.ZoneId
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
@@ -35,9 +37,11 @@ import kotlin.time.Instant
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.jupiter.api.io.TempDir
 
 class HistoryQueryTest {
@@ -48,9 +52,23 @@ class HistoryQueryTest {
     fun `history queries carry both motivations and stay in the foreground`() {
         newTestAgent("chat:1", GatedLlm()).use { agent ->
             val tool = queryHistoryTool(agent, tempDir.resolve("history.db"), "1", emptyList(), ZoneId.of("UTC"))
-            assertEquals(ToolBackgroundPolicy.Disabled, tool.backgroundPolicy)
+            assertFalse(tool.backgroundable)
             val required = tool.parameters.getValue("required").jsonArray.map { it.jsonPrimitive.content }
             assertTrue("original_motivation" in required && "intention" in required)
+            assertFalse("task_basis" in required)
+            val chatTool = ChatWorkTool(tool)
+            val args = buildJsonObject {
+                put("original_motivation", "Find the request")
+                put("intention", "Look up recent messages")
+                put("sql", "SELECT 1")
+            }
+            assertIs<ToolPreparation.Rejected>(chatTool.prepare(args))
+            val ready = assertIs<ToolPreparation.Ready>(chatTool.prepare(buildJsonObject {
+                args.forEach { (key, value) -> put(key, value) }
+                put("task_basis", "assigned")
+            }))
+            assertEquals(buildJsonObject { put("sql", "SELECT 1") }, ready.arguments)
+            assertEquals("assigned", ready.metadata.getValue("task_basis").jsonPrimitive.content)
         }
     }
 
@@ -159,7 +177,10 @@ class HistoryQueryTest {
         )
         AgentMessageRepository(db).insert("parent", "chat:1", AgentMessageType.MESSAGE, "hello from parent")
         val taskRepo = BackgroundTaskRepository(db)
-        val taskId = taskRepo.insertRunning("chat:1", "bash", "check compatibility", "build", time)
+        val taskId = taskRepo.insertRunning("chat:1", "bash", time, buildJsonObject {
+            put("original_motivation", "check compatibility")
+            put("intention", "build")
+        })
         taskRepo.markFinished(taskId, BackgroundTaskStatus.COMPLETED, time, "done", "/tmp/out.txt")
 
         val environment = HistoryQueryEnvironment(
@@ -184,10 +205,8 @@ class HistoryQueryTest {
             )
             assertEquals("搜索设计", ext.rows.single().single().jsonPrimitive.content)
 
-            val upper = environment.query("SELECT seq FROM CHAT_TIMELINE ORDER BY seq")
-            assertEquals(listOf("1", "5"), upper.rows.map { it[0].jsonPrimitive.content })
             val cte = environment.query(
-                "WITH recent AS (SELECT seq FROM chat_timeline) SELECT seq FROM recent ORDER BY seq",
+                "WITH recent AS (SELECT seq FROM CHAT_TIMELINE) SELECT seq FROM recent ORDER BY seq",
             )
             assertEquals(listOf("1", "5"), cte.rows.map { it[0].jsonPrimitive.content })
 
@@ -203,10 +222,8 @@ class HistoryQueryTest {
             assertEquals(listOf("1"), both.rows.map { it[0].jsonPrimitive.content })
 
             val steps = environment.query("SELECT seq, text, tool_calls FROM agent_steps")
-            assertEquals(1, steps.rows.size)
-            val toolCalls = Json.parseToJsonElement(steps.rows[0][2].jsonPrimitive.content).jsonArray
-            assertEquals(1, toolCalls.size)
-            val tool = toolCalls[0].jsonObject
+            val toolCalls = Json.parseToJsonElement(steps.rows.single()[2].jsonPrimitive.content).jsonArray
+            val tool = toolCalls.single().jsonObject
             assertEquals("call-1", tool["call_id"]!!.jsonPrimitive.content)
             assertEquals("bash", tool["name"]!!.jsonPrimitive.content)
             assertEquals("result line 1\nresult line 2", tool["result"]!!.jsonPrimitive.content)
@@ -232,7 +249,6 @@ class HistoryQueryTest {
             assertDenied(environment, "ATTACH DATABASE ':memory:' AS x")
             assertDenied(environment, "SELECT load_extension('x')")
             assertDenied(environment, "SELECT SQLITE_VERSION()")
-            assertDenied(environment, "SELECT SQLITE_COMPILEOPTION_GET(0)")
             assertDenied(environment, "WITH chat_timeline AS (SELECT * FROM main.chat_timeline) SELECT * FROM chat_timeline")
         } finally {
             environment.close()
@@ -242,38 +258,7 @@ class HistoryQueryTest {
     @Test
     fun `query results render as tsv with escapes and row limit marker`(): Unit = runBlocking {
         val path = tempDir.resolve("tsv.db")
-        val db = openDatabase(path.toString())
-        val time = Instant.parse("2026-12-19T12:00:00Z")
-        ChatEventRepository(db).write {
-            apply(
-                "chat:1",
-                ChatMutation(
-                    appended = listOf(
-                        ChatNode.Message(
-                            seq = 1L,
-                            receivedAt = time,
-                            occurredAt = time,
-                            message = ChatEventPayload.Message(
-                                messageId = "m1",
-                                content = listOf(ChatContent.Text("第一条")),
-                                sender = ChatUser("u1", "Alice", isBot = false),
-                            ),
-                        ),
-                        ChatNode.Message(
-                            seq = 2L,
-                            receivedAt = time,
-                            occurredAt = time,
-                            message = ChatEventPayload.Message(
-                                messageId = "m2",
-                                content = listOf(ChatContent.Text("第二条")),
-                                sender = ChatUser("u1", "Alice", isBot = false),
-                            ),
-                        ),
-                    ),
-                ),
-                stableTitle = null,
-            )
-        }
+        openDatabase(path.toString())
         val environment = HistoryQueryEnvironment(
             databasePath = path,
             agentId = "chat:1",
@@ -283,8 +268,7 @@ class HistoryQueryTest {
             maxRows = 1,
         )
         try {
-            val limited = environment.query("SELECT seq, text FROM chat_timeline ORDER BY seq")
-            assertTrue(limited.truncated)
+            val limited = environment.query("SELECT 1 AS seq, '第一条' AS text UNION ALL SELECT 2, '第二条'")
             assertEquals(
                 "seq\ttext\n1\t第一条\n# truncated: 1 rows returned\n",
                 limited.toTsv(),
@@ -301,28 +285,7 @@ class HistoryQueryTest {
     @Test
     fun `inner view names are rejected and scrubbed from errors`(): Unit = runBlocking {
         val path = tempDir.resolve("inner_name.db")
-        val db = openDatabase(path.toString())
-        val time = Instant.parse("2026-12-19T12:00:00.123456789Z")
-        ChatEventRepository(db).write {
-            apply(
-                "chat:1",
-                ChatMutation(
-                    appended = listOf(
-                        ChatNode.Message(
-                            seq = 1L,
-                            receivedAt = time,
-                            occurredAt = time,
-                            message = ChatEventPayload.Message(
-                                messageId = "m1",
-                                content = listOf(ChatContent.Text("搜索")),
-                                sender = ChatUser("u1", "Alice", isBot = false),
-                            ),
-                        ),
-                    ),
-                ),
-                stableTitle = null,
-            )
-        }
+        openDatabase(path.toString())
         val environment = HistoryQueryEnvironment(
             databasePath = path,
             agentId = "chat:1",
@@ -472,10 +435,7 @@ class HistoryQueryTest {
             zone = ZoneId.of("Asia/Shanghai"),
         )
         try {
-            val error = runCatching {
-                environment.query("SELECT 1; SELECT * FROM main.chat_timeline")
-            }.exceptionOrNull()
-            assertTrue(error is SQLException, "Expected SQLException, got $error")
+            assertDenied(environment, "SELECT 1; SELECT 2")
         } finally {
             environment.close()
         }

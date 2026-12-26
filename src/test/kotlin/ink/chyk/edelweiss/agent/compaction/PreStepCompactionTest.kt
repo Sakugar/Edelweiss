@@ -16,8 +16,11 @@ import ink.chyk.edelweiss.agent.timeline.Sequencer
 import ink.chyk.edelweiss.agent.timeline.TemporaryStepJournal
 import ink.chyk.edelweiss.agent.timeline.Timeline
 import ink.chyk.edelweiss.agent.timeline.TimelineEntry
+import ink.chyk.edelweiss.agent.timeline.WorkMetadataRenderer
 import ink.chyk.edelweiss.agent.tool.toLlmTool
 import ink.chyk.edelweiss.chat.tools.StaySilentTool
+import ink.chyk.edelweiss.chat.tools.StaySilentWithReasonTool
+import ink.chyk.edelweiss.config.ToolChoice
 import ink.chyk.edelweiss.database.openDatabase
 import ink.chyk.edelweiss.llm.LlmApi
 import ink.chyk.edelweiss.llm.LlmCall
@@ -28,6 +31,7 @@ import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -40,13 +44,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 class PreStepCompactionTest {
     private class TextEntry(
         override val seq: Long,
         val text: String,
     ) : TimelineEntry {
-        override fun toMessages(): List<LlmMessage> =
+        override fun toMessages(renderMetadata: WorkMetadataRenderer): List<LlmMessage> =
             listOf(LlmMessage.User(listOf(LlmInputContent.Text(text))))
     }
 
@@ -144,6 +149,56 @@ class PreStepCompactionTest {
         assertEquals(CompactionOutcome.Compacted, compactor.compactionJob(this).await())
         assertEquals("summary", repo.load(id)?.summary)
         assertEquals("validate", runs.errors(id).single().subject)
+    }
+
+    @Test
+    fun `only provider FORCE uses the declared summary tool`(): Unit = runBlocking {
+        val repo = tempCompactionRepo()
+        val tools = listOf(StaySilentWithReasonTool.toLlmTool())
+        for (choice in listOf(ToolChoice.FORCE, ToolChoice.LOCAL_FORCE)) {
+            val id = "summary-$choice"
+            val sequencer = InMemorySequencer()
+            val timeline = RecordTimeline<TextEntry>().apply {
+                append(TextEntry(sequencer.next(), "history"))
+                append(TextEntry(sequencer.next(), "recent"))
+            }
+            val context = AgentContext(
+                id, listOf(timeline), TemporaryStepJournal(id), sequencer,
+                compactionRepository = repo, currentModelName = "fake",
+            )
+            context.snapshot()
+            val calls = mutableListOf<LlmCall>()
+            val llm = scriptedLlm(choice) { _, call ->
+                calls += call
+                if (choice == ToolChoice.FORCE) {
+                    listOf(LlmOutputContent.ToolCall("1", "stay_silent", buildJsonObject { put("reason", "summary") }))
+                } else {
+                    listOf(LlmOutputContent.Text("summary"))
+                }
+            }
+            val spec = AgentCompactionSpec(
+                maxContextTokens = 1_000, workingWindowTokens = 0,
+                forcedSummaryTool = ForcedSummaryTool("stay_silent", "reason"), maxAttempts = 1,
+            )
+            val compactor = ContextCompactor(context, llm, "chat", tools, spec, { "COMPACT" })
+            assertEquals(CompactionOutcome.Compacted, compactor.compactionJob(this).await(), id)
+            assertEquals("summary", repo.load(id)?.summary)
+            val call = calls.single()
+            assertEquals(tools, call.tools)
+            assertEquals(choice == ToolChoice.FORCE, call.flattenedText().contains("stay_silent"), id)
+        }
+    }
+
+    @Test
+    fun `FORCE with no reason parameter fails during assembly`() {
+        val context = AgentContext(
+            "chat", emptyList(), TemporaryStepJournal("chat"), InMemorySequencer(), currentModelName = "fake",
+        )
+        val llm = scriptedLlm(ToolChoice.FORCE) { _, _ -> error("unexpected model call") }
+        val spec = AgentCompactionSpec(1_000, 0, forcedSummaryTool = ForcedSummaryTool("stay_silent", "reason"))
+        assertFailsWith<IllegalArgumentException> {
+            ContextCompactor(context, llm, "chat", listOf(StaySilentTool.toLlmTool()), spec, { "COMPACT" })
+        }
     }
 
     @Test

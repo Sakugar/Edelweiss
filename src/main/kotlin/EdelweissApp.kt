@@ -33,6 +33,7 @@ import ink.chyk.edelweiss.database.openDatabase
 import ink.chyk.edelweiss.inspector.InspectorAuth
 import ink.chyk.edelweiss.inspector.InspectorEvents
 import ink.chyk.edelweiss.inspector.InspectorServer
+import ink.chyk.edelweiss.integrations.jsbridge.JsBridgeClient
 import ink.chyk.edelweiss.integrations.mcp.McpClientManager
 import ink.chyk.edelweiss.integrations.mcp.mcpHttpClient
 import ink.chyk.edelweiss.llm.LlmApi
@@ -87,7 +88,8 @@ class EdelweissApp(
     val agentProgress: AgentProgressRepository = AgentProgressRepository(database, sequences)
     val oneBotInbox: OneBotInboxRepository = OneBotInboxRepository(database)
     val mediaDescriptions: MediaDescriptionRepository = MediaDescriptionRepository(database)
-    val agentRuns = AgentRunRepository(database)
+    private val inspectorEvents = config.inspector?.takeIf { it.enabled }?.let { InspectorEvents(this) }
+    val agentRuns = AgentRunRepository(database, inspectorEvents?.let { it::issueRecorded })
     val modelRequests = ModelRequestRepository(database)
     val agentCompactions: AgentCompactionRepository = AgentCompactionRepository(database)
     val backgroundTaskRepository: BackgroundTaskRepository = BackgroundTaskRepository(database, sequences)
@@ -98,6 +100,9 @@ class EdelweissApp(
     private val llmHttpClients = mutableMapOf<Proxy?, HttpClient>()
     val webHttpClient: HttpClient = webHttpClient(proxy = config.toolProxy)
     val mcpHttpClient: HttpClient = mcpHttpClient(proxy = config.toolProxy)
+    val jsBridge = (config.jsBridge ?: config.telegram?.takeIf {
+        config.chats.keys.any { it.startsWith("telegram:") }
+    })?.let(::JsBridgeClient)
     val llms: Map<String, LlmApi>
     val systemOneClient: SystemOneClient?
     val mcpManager: McpClientManager
@@ -130,12 +135,13 @@ class EdelweissApp(
         try {
             fun modelClient(proxy: Proxy?) = llmHttpClients.getOrPut(proxy) { llmHttpClient(proxy = proxy) }
 
+            val auth = config.inspector?.takeIf { it.enabled }?.let { InspectorAuth(it) }
             llms = config.models.mapValues { (modelKey, model) ->
                 LlmApi.from(
                     model = model,
                     transport = SseHttpTransport(modelClient(model.proxy)),
                     json = LlmJson,
-                    requestLog = ModelRequestLog(database, modelKey),
+                    requestLog = ModelRequestLog(database, modelKey, onChange = inspectorEvents?.let { it::modelChanged }),
                 )
             }
             systemOneClient = config.systemOne?.let { SystemOneClient(it, modelClient(it.proxy), LlmJson) }
@@ -148,8 +154,6 @@ class EdelweissApp(
             )
 
             mediaCache = MediaCache(Path(config.mediaCache.dir), config.mediaCache.ttl)
-            val auth = config.inspector?.takeIf { it.enabled }?.let { InspectorAuth(it) }
-            val inspectorEvents = auth?.let { InspectorEvents() }
             agentRegistry = AgentRegistry(
                 llms = llms,
                 stepRepository = agentSteps,
@@ -191,6 +195,7 @@ class EdelweissApp(
                 databasePath = Path(config.database.path),
                 agentRegistry = agentRegistry,
                 systemOneClient = systemOneClient,
+                jsBridge = jsBridge,
                 webHttpClient = webHttpClient,
                 mediaCache = mediaCache,
                 instantViewImages = instantViewImages,
@@ -237,8 +242,10 @@ class EdelweissApp(
                 client.start()
                 startedClients += client
             }
+            jsBridge?.start()
             inspector?.start()
         } catch (error: Throwable) {
+            jsBridge?.stop()
             startedClients.asReversed().forEach { client ->
                 runCatching { client.stop() }.onFailure {
                     logger.warn("Failed to roll back platform client {}: {}", client.javaClass.simpleName, it.message)
@@ -284,6 +291,7 @@ class EdelweissApp(
         mediaCacheCleanupScope?.cancel()
 
         // 2. 先停平台客户端，停止产出新事件
+        jsBridge?.stop()
         platformClients.asReversed().forEach { client ->
             runCatching { client.stop() }.onFailure {
                 logger.warn("Failed to stop platform client {}: {}", client.javaClass.simpleName, it.message)
@@ -310,6 +318,7 @@ class EdelweissApp(
     }
 
     private fun closeHttpClients() {
+        jsBridge?.close()
         for (client in llmHttpClients.values + webHttpClient + mcpHttpClient) {
             runCatching { client.close() }.onFailure {
                 logger.warn("Failed to close HttpClient: {}", it.message)
@@ -328,9 +337,8 @@ class EdelweissApp(
         for ((platform, chatIds) in config.chats.keys.groupBy(::chatPlatform)) {
             when (platform) {
                 "telegram" -> {
-                    val settings = requireNotNull(config.telegram) { "Telegram chats require telegram configuration" }
                     val client = TelegramClient(
-                        config = settings,
+                        bridge = requireNotNull(jsBridge) { "Telegram chats require jsBridge configuration" },
                         allowedChats = chatIds.toSet(),
                         accept = ::acceptEvent,
                         onTyping = { chatId, userId -> chatSessionRegistry.find(chatId)?.onTyping(userId) },

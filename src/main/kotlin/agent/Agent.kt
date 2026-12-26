@@ -23,7 +23,10 @@ import ink.chyk.edelweiss.agent.timeline.Sequencer
 import ink.chyk.edelweiss.agent.timeline.TemporaryStepJournal
 import ink.chyk.edelweiss.agent.timeline.Timeline
 import ink.chyk.edelweiss.agent.timeline.TimelineEntry
+import ink.chyk.edelweiss.agent.timeline.WorkMetadataRenderer
 import ink.chyk.edelweiss.agent.tool.AgentTool
+import ink.chyk.edelweiss.agent.tool.LocalToolChoiceHook
+import ink.chyk.edelweiss.agent.tool.LocalToolChoicePolicy
 import ink.chyk.edelweiss.agent.tool.ToolOutputLimiter
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
@@ -53,6 +56,8 @@ data class AgentSpec(
 
     /** 装配时渲染一次的系统提示词；整个 agent 生命周期内保持不变。 */
     val systemPrompt: (Agent) -> String = { AgentContext.DEFAULT_SYSTEM_PROMPT },
+    /** 返回允许写进模型上下文的 XML 片段，默认不展示工作元数据。 */
+    val renderWorkMetadata: WorkMetadataRenderer = { "" },
     /** 锁内捕获、挂在窗口最前端的前置条目（如会话 `<meta>`），位于压缩摘要和正文时间线之前。 */
     val leadingEntries: (Agent) -> List<TimelineEntry> = { emptyList() },
     /** 冷启动时恢复业务时间线切点之后的原文。 */
@@ -86,7 +91,15 @@ data class AgentSpec(
     val tools: (Agent) -> List<AgentTool> = { emptyList() },
     val maxSteps: Int = 64,
 
-    /** 挂在运行生命周期上的扩展点；[AgentRegistry] 会把上下文预算检查钩子接在后面。 */
+    /**
+     * 本地工具选择的拦截策略。
+     *
+     * `LOCAL_FORCE` / `LOCAL_NONE` 写不进协议层，由 [AgentRegistry] 按这里的策略决定是否挂载
+     * [LocalToolChoiceHook]：默认跟随模型配置，特定 agent 可以关掉或改成相反的策略。
+     */
+    val localToolChoice: LocalToolChoicePolicy = LocalToolChoicePolicy.Inherit,
+
+    /** 挂在运行生命周期上的扩展点；[AgentRegistry] 会把上下文预算和本地工具选择的 hook 接在后面。 */
     val hooks: (Agent) -> List<AgentHook> = { emptyList() },
 
     /** 单次工具调用返回文本的字节上限，超限时由框架做 50%/50% 头尾截断并保存完整结果。 */

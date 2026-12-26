@@ -13,11 +13,12 @@ import ink.chyk.edelweiss.llm.LlmResult
 
 /** [Agent.addEventListener] 只读监听的运行事件。一次 step 的重试共用 seq，attempt 从 0 开始。 */
 sealed interface AgentEvent {
-    data class RunStarted(val reasons: List<RunTrigger>) : AgentEvent
+    data class RunStarted(val reasons: List<RunTrigger>, val runId: String) : AgentEvent
     data class RunEnded(
         val reason: RunEndReason,
         val error: String?,
         val handledUpToSeq: Long,
+        val runId: String,
     ) : AgentEvent
 
     data class RequestStarted(val request: AgentRequest, val model: String) : AgentEvent
@@ -63,6 +64,7 @@ sealed interface AgentEvent {
     data class CompactionStarted(
         val attempt: Int, val previous: CompactionCheckpoint?, val cutoffSeq: Long, val call: LlmCall,
     ) : AgentEvent
+    data object CompactionCancelled : AgentEvent
     data class CompactionCompleted(val checkpoint: CompactionCheckpoint) : AgentEvent
     data class CompactionFailed(val error: String, val willRetry: Boolean) : AgentEvent
 }

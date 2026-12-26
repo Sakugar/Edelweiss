@@ -51,7 +51,7 @@ interface Timeline {
 
 interface TimelineEntry {
     val seq: Long
-    fun toMessages(): List<LlmMessage>
+    fun toMessages(renderMetadata: WorkMetadataRenderer = { "" }): List<LlmMessage>
 }
 ```
 
@@ -64,7 +64,7 @@ interface TimelineEntry {
 
 `StepJournal` 只交出 `COMPLETED` 的 step。两种读取都先去掉其他模型留下的 reasoning，再按 `trimStaleSteps` 裁剪旧 step。聊天时间线过滤自己发送的回声。原始日志和聊天历史仍在数据库中。
 
-`mergeTimelines` 用小根堆按 `seq` 合并各来源的有序列表。共有 K 个来源、N 个条目时，归并开销为 O(N log K)。渲染时调用各条目的 `toMessages()`，将相邻的外部内容折叠成一条 `LlmMessage.User`。正常模型请求的尾部提示词单独追加，压缩请求则在末尾放压缩指令。
+`mergeTimelines` 用小根堆按 `seq` 合并各来源的有序列表。共有 K 个来源、N 个条目时，归并开销为 O(N log K)。`AgentSpec.renderWorkMetadata` 是装配方提供的函数，决定工作元数据中哪些内容可以展示给模型，默认返回空字符串。估算压缩切片大小和渲染模型输入时都调用各条目的 `toMessages(renderMetadata)`，将相邻的外部内容折叠成一条 `LlmMessage.User`。正常模型请求的尾部提示词单独追加，压缩请求则在末尾放压缩指令。
 
 ## 什么时候压缩
 
@@ -152,11 +152,15 @@ val estimated = completion.usage.inputTokens.takeIf { it > 0L }
 
 ## 压缩请求与前缀缓存
 
-压缩器复用主模型及其工具定义和系统提示词，让两次请求尽量共享前缀。它在上一轮摘要和待压缩的记录之后追加一条独立的压缩指令。保留窗口里的原文留给后续快照。
+压缩器复用主模型及其工具定义、系统提示词和工具选择配置，让两次请求尽量共享前缀。它在上一轮摘要和待压缩的记录之后追加一条独立的压缩指令。保留窗口里的原文留给后续快照。
 
 ![模型请求与压缩请求共享前缀，末尾分别放近期原文和压缩指令](images/compaction-kv-prefix.svg)
 
-压缩器只接受非空的纯文本摘要。如果模型返回工具调用，压缩器会重试，不执行工具，也不往 step 日志里写记录。
+压缩器根据实际调用的模型选择摘要格式。只有 `ToolChoice.FORCE` 要求提供商强制调用工具。未设置 `toolChoice` 或配置为 `NONE`、`LOCAL_FORCE`、`LOCAL_NONE` 时，压缩器要求非空的纯文本摘要。压缩请求直接调用模型，跳过普通 step 的本地工具选择钩子。
+
+在 `FORCE` 下，`forcedSummaryTool` 指定一个已有工具和一个字符串参数来承载摘要。主聊天使用 `stay_silent.reason`，子代理使用 `message_agent.message`。压缩器在组装时校验实际工具定义，缺少工具或字符串参数就报错。因此主聊天配置 `FORCE` 时须开启 `tools.staySilent.recordReason`。这个开关只决定工具是否提供 `reason` 字段。
+
+强制工具模式下，模型必须恰好调用一次指定工具，且指定参数内容非空。压缩器只提取摘要，不执行工具，也不往 step 日志里写记录。
 
 ## 检查点与恢复
 

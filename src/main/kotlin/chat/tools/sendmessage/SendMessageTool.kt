@@ -13,13 +13,14 @@ import ink.chyk.edelweiss.agent.tool.ToolOutcome
 import ink.chyk.edelweiss.agent.tool.ToolRecoveryPolicy
 import ink.chyk.edelweiss.agent.tool.objectSchema
 import ink.chyk.edelweiss.agent.tool.typedTool
+import ink.chyk.edelweiss.chat.ASSIGNED_WORK
 import ink.chyk.edelweiss.chat.MessageIdMapper
 import ink.chyk.edelweiss.chat.persistence.ChatEventRepository
-import ink.chyk.edelweiss.chat.tools.FOCUS_MODE
 import ink.chyk.edelweiss.runtime.WorkspaceRuntime
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.slf4j.LoggerFactory
@@ -51,7 +52,7 @@ private data class SendMessageArgs(
 /**
  * 向当前聊天发送消息（支持回复与工作区媒体附件）。
  *
- * 发送前依次运行 [hooks]（如长度限制、口癖与防御性写作审查）；Markdown 解析、盘古化以及
+ * 发送前依次运行 [hooks]（如长度限制与防御性写作审查）；Markdown 解析、盘古化以及
  * 平台格式转换（Telegram HTML / OneBot 降级纯文本）统一交给对应平台的 `Adapter.sendMessage` 完成。
  */
 fun sendMessageTool(
@@ -129,7 +130,7 @@ fun sendMessageTool(
         text = args.text,
         replyToMessageId = replyTo,
         hasAttachments = args.attachments.isNotEmpty(),
-        inFocus = agent.tempStates[FOCUS_MODE] == true,
+        hasAssignedWork = agent.tempStates[ASSIGNED_WORK] == true,
         canReact = adapter is ReactionAdapter,
         states = agent.tempStates,
     )
@@ -172,9 +173,12 @@ fun sendMessageTool(
         ),
     )
 
+    var ext: JsonObject? = null
     for (hook in hooks) {
         try {
-            hook.afterSend(hookContext, messageId)
+            hook.afterSend(hookContext, messageId)?.let { fields ->
+                ext = JsonObject(ext.orEmpty() + fields)
+            }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -188,6 +192,7 @@ fun sendMessageTool(
             put("message_id", messageIds.modelVisibleId(messageId))
         },
         stillWorking = args.stillWorking ?: false,
+        ext = ext,
     )
 }
 

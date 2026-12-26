@@ -9,23 +9,24 @@
 | **定位** | 拦截与改写执行流 | 只读事后观测，绝不干涉执行流 |
 | **装配时机** | `AgentSpec` 构造期静态装配，顺序固定、不热插拔 | `Agent` 创建后随时注册，返回注销句柄 `() -> Unit` |
 | **调用方式** | 运行协程内同步 / 挂起调用，返回控制决策 | 状态切换并释放锁后同步回调，异常仅记日志 |
-| **典型使用者** | `ContextBudgetHook` | `AgentScheduler` |
+| **典型使用者** | `ContextBudgetHook`、`LocalToolChoiceHook` | `AgentScheduler` |
 
 ## 静态切点（`AgentHook`）
 
 通过 `AgentSpec.hooks` 装配给 `AgentLoop`，在运行协程里按装配顺序同步执行；抛出的异常记日志后忽略，取消信号原样上抛。
 
-一次运行可经过以下七个切点。
+一次运行可经过以下八个切点。
 
-- `onRunStart()`：运行启动后、第一个 step 之前；
+- `onRunStart(reasons)`：运行启动后、第一个 step 之前；
 - `beforeStep(snapshot)`：每次取完快照、发起模型请求前（仍处于可打断的 `REASONING`），可返回 `RefreshSnapshot` 要求重新取快照，或返回 `Stop` 直接结束本次运行；
 - `beforeLlmCall(call, attempt)`：每次发起模型请求前，可以返回调整后的 `LlmCall`；
 - `onLlmEvent(call, event, attempt)`：流式接收每个事件时（早于状态切到 `ACTING`），可返回 `AbortAndRetry` 立即掐断流并重试；
 - `afterLlmCall(call, result, attempt)`：模型完整返回后、落 journal 和执行工具之前，可返回 `Retry` 丢弃本次输出并在当前 step 内重试；
+- `beforeTools(calls)` 在所有工具开始执行前，按模型写出顺序接收通过校验的调用和各自的元数据。
 - `onStepComplete(completion)`：每个 step 落盘后（处于不可打断的 `AFTER_STEP`），返回 `Stop` 时本次运行就此收尾。
 - `onRunEnd(result)` 在运行收尾时调用。子代理在这里投递结果。被取消的运行不会经过这一步。
 
-`AgentRegistry` 装配预算检查钩子 `ContextBudgetHook`。
+`AgentRegistry` 装配预算检查钩子 `ContextBudgetHook`，并按模型配置选择是否加入 `LocalToolChoiceHook`。
 
 `onRunEnd` 返回后，只有正常完成的运行才推进已处理位置。随后执行循环回到空闲状态，发出 `RunEnded` 事件供调度器结算。
 

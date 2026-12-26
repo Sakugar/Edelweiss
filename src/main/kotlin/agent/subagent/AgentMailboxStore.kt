@@ -4,17 +4,19 @@ import ink.chyk.edelweiss.agent.timeline.InMemorySequencer
 import ink.chyk.edelweiss.agent.timeline.RecordTimeline
 import ink.chyk.edelweiss.agent.timeline.Sequencer
 import ink.chyk.edelweiss.agent.timeline.Timeline
+import ink.chyk.edelweiss.agent.tool.EMPTY_METADATA
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Clock
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonObject
 
 interface AgentMailboxStore {
     /** 写一行并返回；seq 由全局时钟在同一事务里发放。 */
     suspend fun insert(from: String, to: String, type: AgentMessageType, content: String): AgentMessage
 
     /** 写 task 行：先插占位行拿到主键，回填 to_agent，同一事务；返回这封任务信。 */
-    suspend fun insertTask(from: String, content: String): AgentMessage
+    suspend fun insertTask(from: String, content: String, metadata: JsonObject = EMPTY_METADATA): AgentMessage
 
     /** 恢复指定收件人尚未压缩的来信。 */
     suspend fun load(agentId: String, after: Long): List<AgentMessage>
@@ -44,6 +46,9 @@ class InMemoryAgentMailboxStore(
             from = from,
             to = to,
             type = type,
+            metadata = messages.firstOrNull {
+                it.type == AgentMessageType.TASK && it.to == from && it.from == to
+            }?.metadata ?: EMPTY_METADATA,
             content = content,
             at = clock.now(),
         )
@@ -51,7 +56,11 @@ class InMemoryAgentMailboxStore(
         message
     }
 
-    override suspend fun insertTask(from: String, content: String): AgentMessage = mutex.withLock {
+    override suspend fun insertTask(
+        from: String,
+        content: String,
+        metadata: JsonObject,
+    ): AgentMessage = mutex.withLock {
         val id = nextId.incrementAndGet()
         val childId = "sa-$id"
         val message = AgentMessage(
@@ -60,6 +69,7 @@ class InMemoryAgentMailboxStore(
             from = from,
             to = childId,
             type = AgentMessageType.TASK,
+            metadata = metadata,
             content = content,
             at = clock.now(),
         )

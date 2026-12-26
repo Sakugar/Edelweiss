@@ -1,7 +1,8 @@
 package ink.chyk.edelweiss.agent.events
 
-import ink.chyk.edelweiss.agent.background.appendTaskMotivation
 import ink.chyk.edelweiss.agent.timeline.TimelineEntry
+import ink.chyk.edelweiss.agent.timeline.WorkMetadataRenderer
+import ink.chyk.edelweiss.agent.tool.EMPTY_METADATA
 import ink.chyk.edelweiss.llm.LlmInputContent
 import ink.chyk.edelweiss.llm.LlmMessage
 import ink.chyk.edelweiss.util.escapeXmlAttr
@@ -12,6 +13,7 @@ import kotlin.time.Instant
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 
 /**
  * 系统写入 agent 上下文前缀的运行时事件载荷。
@@ -26,8 +28,7 @@ sealed interface RuntimeEventPayload {
     data class TaskStillRunning(
         @SerialName("task_id") val taskId: Long,
         val tool: String,
-        @SerialName("original_motivation") val originalMotivation: String? = null,
-        val intention: String? = null,
+        val metadata: JsonObject = EMPTY_METADATA,
         @SerialName("output_file") val outputFile: String? = null,
         @SerialName("elapsed_sec") val elapsedSec: Long,
         @SerialName("no_output_sec") val noOutputSec: Long? = null,
@@ -61,12 +62,13 @@ data class RuntimeEvent(
     val at: Instant,
 ) : TimelineEntry {
     val type: String get() = payload.type
+    val metadata get() = (payload as? RuntimeEventPayload.TaskStillRunning)?.metadata ?: EMPTY_METADATA
 
-    override fun toMessages(): List<LlmMessage> = listOf(
-        LlmMessage.User(listOf(LlmInputContent.Text(renderXml()))),
+    override fun toMessages(renderMetadata: WorkMetadataRenderer): List<LlmMessage> = listOf(
+        LlmMessage.User(listOf(LlmInputContent.Text(renderXml(renderMetadata)))),
     )
 
-    internal fun renderXml(zone: ZoneId = ZoneId.systemDefault()): String {
+    internal fun renderXml(renderMetadata: WorkMetadataRenderer, zone: ZoneId = ZoneId.systemDefault()): String {
         val timestamp = formatTimestamp(at, zone)
         return when (val current = payload) {
             is RuntimeEventPayload.TaskStillRunning -> buildString {
@@ -80,7 +82,7 @@ data class RuntimeEvent(
                     append(" no-output-for=\"${formatDurationCompact(idle)}\"")
                 }
                 append(" t=\"$timestamp\">\n")
-                appendTaskMotivation(current.originalMotivation, current.intention)
+                append(renderMetadata(current.metadata))
                 if (!current.outputFile.isNullOrBlank()) {
                     append("<output-file>${escapeXmlText(current.outputFile)}</output-file>\n")
                 }

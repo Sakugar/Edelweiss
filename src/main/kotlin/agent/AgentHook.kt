@@ -3,8 +3,15 @@ package ink.chyk.edelweiss.agent
 import ink.chyk.edelweiss.agent.timeline.AgentStep
 import ink.chyk.edelweiss.llm.LlmCall
 import ink.chyk.edelweiss.llm.LlmEvent
+import ink.chyk.edelweiss.llm.LlmOutputContent
 import ink.chyk.edelweiss.llm.LlmResult
 import ink.chyk.edelweiss.llm.LlmUsage
+import kotlinx.serialization.json.JsonObject
+
+data class ValidatedToolCall(
+    val call: LlmOutputContent.ToolCall,
+    val metadata: JsonObject,
+)
 
 /** 一次运行结束的原因，由 [AgentLoop] 在回到 IDLE 时判定。 */
 enum class RunEndReason {
@@ -75,7 +82,7 @@ data class StepCompletion(
 /**
  * 挂在 agent 运行生命周期上的扩展点，通过 [AgentSpec.hooks] 装配给 [AgentLoop]。
  *
- * 切点只覆盖当下需要的几段：运行开始与结束、每次模型请求前后、每个 step 完成。
+ * 切点只覆盖当下需要的几段：运行开始与结束、每次模型请求前后、工具执行前、每个 step 完成。
  * 历史消息的改写和单个工具的调用拦截不在这里：前者会破坏时间线归并与 KV 前缀缓存，
  * 后者依赖 `send_message` 自己的业务上下文，继续留在工具内部。
  *
@@ -84,7 +91,7 @@ data class StepCompletion(
  */
 interface AgentHook {
     /** 运行启动之后、第一个 step 之前调用。 */
-    fun onRunStart() {}
+    fun onRunStart(reasons: List<RunTrigger>) {}
 
     /**
      * 每次取完上下文快照、发起模型请求之前调用，此时 [AgentLoop] 处于可打断的 [AgentState.REASONING]。
@@ -99,6 +106,9 @@ interface AgentHook {
 
     /**
      * 在流式接收模型事件时调用，早于 [AgentLoop] 把状态切到 [AgentState.ACTING]。
+     *
+     * 例如 `LOCAL_NONE` 收到首个 [LlmEvent.ToolCallDelta] 就要求中断并重试，
+     * 这样模型不会继续生成工具参数，状态也始终留在可以被打断的 [AgentState.REASONING]。
      */
     suspend fun onLlmEvent(call: LlmCall, event: LlmEvent, attempt: Int): LlmEventDecision =
         LlmEventDecision.Continue
@@ -110,6 +120,12 @@ interface AgentHook {
      */
     suspend fun afterLlmCall(call: LlmCall, result: LlmResult, attempt: Int): LlmCallDecision =
         LlmCallDecision.Accept(result)
+
+    /** 按模型写出顺序提供本步通过校验的调用，此时所有泳道都还没有启动。 */
+    suspend fun beforeTools(calls: List<ValidatedToolCall>) {}
+
+    /** 工具全部完成后，按 callId 汇总工具内部数据，随本步一起写入 ext。 */
+    fun stepExt(toolExt: Map<String, JsonObject>): JsonObject? = null
 
     /**
      * 每个 step 落盘之后调用，此时 [AgentLoop] 处于不可打断的 [AgentState.AFTER_STEP]。
